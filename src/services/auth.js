@@ -56,6 +56,9 @@ export async function createSessionFromUrl(url) {
  */
 export async function signInWithGoogle() {
   const redirectTo = redirectUrl()
+  // [TEMPORAIRE] Affiche l'URL de retour exacte à ajouter dans les Redirect URLs
+  // du dashboard Supabase (Authentication -> URL Configuration). À retirer ensuite.
+  console.log('REDIRECT URI =', redirectTo)
 
   const { data, error } = await supabase.auth.signInWithOAuth({
     provider: 'google',

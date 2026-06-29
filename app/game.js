@@ -315,7 +315,9 @@ export default function GameScreen() {
 
   const isLastRound = roundIndex + 1 >= questions.length
   const danger = timeLeft <= 5
-  const hideSubtitle = mode === 'otaku'
+  // Masque l'artiste pendant les propositions / l'attribution (Otaku + Multi-artistes) ;
+  // il est révélé au reveal. En multi, sinon reconnaître la voix rend la manche trop facile.
+  const hideSubtitle = mode === 'otaku' || mode === 'multi'
 
   return (
     <View style={[styles.container, { paddingTop: insets.top + spacing.md, paddingBottom: insets.bottom + spacing.md }]}>
@@ -398,7 +400,7 @@ export default function GameScreen() {
           <View>
             <Text style={styles.answerKicker}>RÉPONSE CHOISIE</Text>
             <Text style={styles.answerTitle}>{selectedAnswer.title}</Text>
-            <Text style={styles.answerArtist}>— {selectedAnswer.artist.name}</Text>
+            {!hideSubtitle && <Text style={styles.answerArtist}>— {selectedAnswer.artist.name}</Text>}
             <Text style={styles.instruction}>Qui a donné cette réponse ?</Text>
             <View style={styles.players}>
               {players.map((p, i) => (

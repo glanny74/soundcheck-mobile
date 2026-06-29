@@ -17,6 +17,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context'
 import { colors } from '../src/theme'
 import { GameProvider } from '../src/contexts/GameContext'
 import { AuthProvider } from '../src/contexts/AuthContext'
+import { OnlineProvider } from '../src/contexts/OnlineContext'
 
 export default function RootLayout() {
   return (
@@ -27,17 +28,20 @@ export default function RootLayout() {
       <AuthProvider>
         {/* GameProvider : partage l'état de la session de jeu à tous les écrans. */}
         <GameProvider>
-          {/* Barre de statut en blanc, car notre fond est sombre. */}
-          <StatusBar style="light" />
+          {/* OnlineProvider : état du multijoueur en ligne (salon + config hôte). */}
+          <OnlineProvider>
+            {/* Barre de statut en blanc, car notre fond est sombre. */}
+            <StatusBar style="light" />
 
-          <Stack
-            screenOptions={{
-              headerShown: false, // pas de barre de navigation native : on gère nos propres en-têtes
-              contentStyle: { backgroundColor: colors.bg },
-              animation: 'slide_from_right', // transition latérale fluide
-              gestureEnabled: true, // retour par balayage
-            }}
-          />
+            <Stack
+              screenOptions={{
+                headerShown: false, // pas de barre de navigation native : on gère nos propres en-têtes
+                contentStyle: { backgroundColor: colors.bg },
+                animation: 'slide_from_right', // transition latérale fluide
+                gestureEnabled: true, // retour par balayage
+              }}
+            />
+          </OnlineProvider>
         </GameProvider>
       </AuthProvider>
     </SafeAreaProvider>

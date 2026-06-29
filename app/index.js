@@ -11,12 +11,10 @@
   `router.push('/chemin')` — le chemin correspond au nom du fichier dans `app/`.
 */
 
-import { useEffect, useState } from 'react'
-import { View, Text, Pressable, StyleSheet, ActivityIndicator } from 'react-native'
+import { View, Text, Pressable, StyleSheet } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { router } from 'expo-router'
 import { colors, spacing, radii, typography } from '../src/theme'
-import { supabase } from '../src/services/supabase'
 import { useAuth } from '../src/contexts/AuthContext'
 import { signOutUser } from '../src/services/auth'
 
@@ -25,17 +23,6 @@ export default function HomeScreen() {
   const insets = useSafeAreaInsets()
   // État d'authentification (le pseudo vient du profil étendu).
   const { isAuthenticated, profile } = useAuth()
-
-  // Petit contrôle de santé du backend, conservé pendant le développement :
-  // prouve que le client Supabase joint bien le projet depuis le téléphone.
-  const [backend, setBackend] = useState('checking') // 'checking' | 'ok' | 'error'
-
-  useEffect(() => {
-    supabase.auth
-      .getSession()
-      .then(({ error }) => setBackend(error ? 'error' : 'ok'))
-      .catch(() => setBackend('error'))
-  }, [])
 
   return (
     <View
@@ -78,24 +65,19 @@ export default function HomeScreen() {
           style={({ pressed }) => [styles.cta, pressed && styles.ctaPressed]}
           onPress={() => router.push('/setup')}
         >
-          <Text style={styles.ctaLabel}>Nouvelle partie</Text>
+          <Text style={styles.ctaLabel}>Partie locale</Text>
         </Pressable>
 
-        {/* Témoin de connexion backend (discret, utile en dev) */}
-        <View style={styles.statusRow}>
-          {backend === 'checking' && (
-            <>
-              <ActivityIndicator size="small" color={colors.textTertiary} />
-              <Text style={styles.statusText}>Connexion…</Text>
-            </>
-          )}
-          {backend === 'ok' && (
-            <Text style={[styles.statusText, { color: colors.green }]}>Supabase connecté</Text>
-          )}
-          {backend === 'error' && (
-            <Text style={[styles.statusText, { color: colors.pink }]}>Backend injoignable</Text>
-          )}
-        </View>
+        {/* Partie en ligne : réservée aux connectés (les RPC l'exigent). Sinon
+            on envoie vers la connexion. */}
+        <Pressable
+          style={({ pressed }) => [styles.ctaSecondary, pressed && styles.ctaPressed]}
+          onPress={() => router.push(isAuthenticated ? '/online' : '/login')}
+        >
+          <Text style={styles.ctaSecondaryLabel}>
+            Jouer en ligne{!isAuthenticated && <Text style={styles.ctaSecondaryHint}>  · connexion requise</Text>}
+          </Text>
+        </Pressable>
       </View>
     </View>
   )
@@ -166,15 +148,22 @@ const styles = StyleSheet.create({
     fontSize: 16,
     color: colors.bg,
   },
-  statusRow: {
-    flexDirection: 'row',
+  ctaSecondary: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.full,
+    paddingVertical: spacing.md + 2,
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    height: 20,
   },
-  statusText: {
-    fontSize: 12,
+  ctaSecondaryLabel: {
+    ...typography.label,
+    fontSize: 16,
+    color: colors.text,
+  },
+  ctaSecondaryHint: {
+    ...typography.label,
+    fontSize: 13,
     color: colors.textTertiary,
+    fontWeight: '400',
   },
 })

@@ -40,3 +40,9 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Contexte projet local (ne pas versionner)
+CLAUDE.md
+
+# Config Claude Code locale (ne pas versionner)
+.claude/
