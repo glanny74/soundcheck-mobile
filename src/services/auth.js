@@ -17,7 +17,6 @@
 */
 
 import { makeRedirectUri } from 'expo-auth-session'
-import * as QueryParams from 'expo-auth-session/build/QueryParams'
 import * as WebBrowser from 'expo-web-browser'
 import { supabase } from './supabase'
 import { isUsernameTaken } from './db'
@@ -31,13 +30,29 @@ function redirectUrl() {
   return makeRedirectUri()
 }
 
+// Lit les paramètres d'une URL de retour : query (?a=b) et fragment (#a=b),
+// où Supabase place les tokens. Reprend getQueryParams d'expo-auth-session,
+// qui n'expose plus ce module interne depuis le SDK 58.
+function getQueryParams(input) {
+  const url = new URL(input, 'https://phony.example')
+  const errorCode = url.searchParams.get('errorCode')
+  url.searchParams.delete('errorCode')
+  const params = Object.fromEntries(url.searchParams)
+  if (url.hash) {
+    new URLSearchParams(url.hash.replace(/^#/, '')).forEach((value, key) => {
+      params[key] = value
+    })
+  }
+  return { errorCode, params }
+}
+
 /**
  * Ouvre une session à partir d'une URL de retour (deep link email ou OAuth).
  * On en extrait les tokens (flux implicite) et on appelle setSession.
  * Exporté pour être réutilisé par l'AuthContext (liens email) et par Google.
  */
 export async function createSessionFromUrl(url) {
-  const { params, errorCode } = QueryParams.getQueryParams(url)
+  const { params, errorCode } = getQueryParams(url)
   if (errorCode) throw new Error(errorCode)
 
   const { access_token, refresh_token } = params
