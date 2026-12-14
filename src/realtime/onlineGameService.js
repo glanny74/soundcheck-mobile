@@ -16,13 +16,8 @@
 */
 
 import { supabase } from '../services/supabase'
-import {
-  getArtistTopTracks,
-  getMultiArtistsTracks,
-  getRandomTracks,
-  getTracksByGenre,
-} from '../services/deezerApi'
 import { buildQuestion } from '../utils/gameLogic'
+import { takeTrackPool } from '../services/trackPool'
 
 // Réduit un titre Deezer à l'essentiel pour l'envoi réseau (id, libellés, pochette).
 function slimTrack(t) {
@@ -42,14 +37,8 @@ function slimTrack(t) {
  * @returns {Array<{choices, audio, correct_track_id}>}
  */
 export async function buildOnlineQuestions(config) {
-  let tracks = []
-  if (config.mode === 'artist') tracks = await getArtistTopTracks(config.artists[0].id)
-  else if (config.mode === 'multi') tracks = await getMultiArtistsTracks(config.artists.map((a) => a.id))
-  else if (config.mode === 'genre') tracks = await getTracksByGenre(config.genre, config.language)
-  else if (config.mode === 'random') tracks = await getRandomTracks()
-
-  // Dédoublonnage par id
-  const pool = Array.from(new Map(tracks.map((t) => [t.id, t])).values())
+  // Pool préchargé pendant le choix du mode (services/trackPool), déjà dédoublonné.
+  const pool = await takeTrackPool(config)
   if (pool.length < 4) {
     throw new Error('Pas assez de titres pour cette partie. Essaie un autre artiste ou genre.')
   }

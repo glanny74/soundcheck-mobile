@@ -1,106 +1,84 @@
 /*
-  Écran « mot de passe oublié » (route « /forgot »).
-  Envoie un email de réinitialisation via Supabase. Le lien rouvrira l'app ;
-  AuthContext détecte alors l'événement PASSWORD_RECOVERY (la saisie du nouveau
-  mot de passe sera ajoutée ensuite).
+  Écran « Mot de passe oublié ? » (route « /forgot ») — porté du web.
+  Envoie un lien de réinitialisation. Le message de succès reste générique
+  (on ne révèle pas si un compte existe pour cet email).
 */
 
 import { useState } from 'react'
-import {
-  View,
-  Text,
-  Pressable,
-  StyleSheet,
-  KeyboardAvoidingView,
-  Platform,
-  ActivityIndicator,
-} from 'react-native'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { View, Text, StyleSheet } from 'react-native'
 import { router } from 'expo-router'
-import { colors, spacing, radii, typography } from '../src/theme'
-import Field from '../src/components/Field'
-import { resetPassword, traduireErreur } from '../src/services/auth'
-
-const ACCENT = colors.blue
+import { colors, fonts, spacing, type } from '../src/theme'
+import AuthLayout from '../src/components/AuthLayout'
+import { Button, ErrorText, FieldLine, Label, Serif } from '../src/components/ui'
+import { resetPassword } from '../src/services/auth'
 
 export default function ForgotScreen() {
-  const insets = useSafeAreaInsets()
   const [email, setEmail] = useState('')
   const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
   const [sent, setSent] = useState(false)
+  const [loading, setLoading] = useState(false)
 
-  const handleReset = async () => {
-    if (!email.trim()) return setError('Renseigne ton email.')
+  const handleSubmit = async () => {
     setError('')
+    if (!email.trim() || !email.includes('@')) {
+      setError('Email invalide.')
+      return
+    }
     setLoading(true)
     try {
       await resetPassword(email.trim())
       setSent(true)
     } catch (err) {
-      setError(traduireErreur(err))
+      if ((err?.message || '').toLowerCase().includes('invalid email')) setError('Email invalide.')
+      else setSent(true)
     } finally {
       setLoading(false)
     }
   }
 
   return (
-    <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <View style={[styles.container, { paddingTop: insets.top + spacing.md, paddingBottom: insets.bottom + spacing.md }]}>
-        <Pressable onPress={() => router.back()} hitSlop={12}>
-          <Text style={styles.backLabel}>‹ Retour</Text>
-        </Pressable>
-
-        <View style={styles.body}>
-          <Text style={styles.kicker}>RÉINITIALISATION</Text>
-          <Text style={styles.title}>
-            Mot de passe <Text style={{ color: ACCENT }}>oublié.</Text>
+    <AuthLayout
+      step="récupération"
+      title="Mot de passe"
+      italicWord="oublié ?"
+      description="Renseigne ton email et nous t'enverrons un lien pour le réinitialiser."
+      onBack={() => router.back()}
+    >
+      {sent ? (
+        <View style={{ gap: spacing.md }}>
+          <Label color={colors.green}>
+            Email envoyé <Serif style={{ fontSize: 15 }}>c'est parti.</Serif>
+          </Label>
+          <Text style={styles.sentTitle}>Vérifie ta boîte mail.</Text>
+          <Text style={[type.body, { fontSize: 15, lineHeight: 22 }]}>
+            Si un compte existe pour{' '}
+            <Text style={{ fontFamily: fonts.sans600, color: colors.text }}>{email.trim()}</Text>, tu vas recevoir un
+            email avec un lien pour réinitialiser ton mot de passe. Ouvre-le sur ce téléphone. Pense à vérifier ton
+            dossier spam.
           </Text>
-
-          {sent ? (
-            <Text style={styles.subtitle}>
-              Si un compte existe pour {email.trim()}, un lien de réinitialisation vient d'être envoyé. Vérifie ta boîte mail.
-            </Text>
-          ) : (
-            <>
-              <Text style={styles.subtitle}>Entre ton email, on t'envoie un lien pour le réinitialiser.</Text>
-              <Field
-                label="EMAIL"
-                accent={ACCENT}
-                placeholder="ton@email.com"
-                value={email}
-                onChangeText={setEmail}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="email-address"
-                textContentType="emailAddress"
-              />
-              {error ? <Text style={styles.error}>{error}</Text> : null}
-              <Pressable
-                style={({ pressed }) => [styles.cta, pressed && styles.ctaPressed]}
-                onPress={handleReset}
-                disabled={loading}
-              >
-                {loading ? <ActivityIndicator color={colors.bg} /> : <Text style={styles.ctaLabel}>Envoyer le lien</Text>}
-              </Pressable>
-            </>
-          )}
         </View>
-      </View>
-    </KeyboardAvoidingView>
+      ) : (
+        <View style={{ gap: spacing.lg }}>
+          <FieldLine
+            label="Email"
+            value={email}
+            onChangeText={setEmail}
+            placeholder="toi@exemple.com"
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="email-address"
+            textContentType="emailAddress"
+            autoComplete="email"
+            onSubmitEditing={handleSubmit}
+          />
+          <ErrorText>{error}</ErrorText>
+          <Button label={loading ? 'Envoi…' : 'Envoyer le lien'} onPress={handleSubmit} disabled={loading} />
+        </View>
+      )}
+    </AuthLayout>
   )
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1, backgroundColor: colors.bg },
-  container: { flex: 1, backgroundColor: colors.bg, paddingHorizontal: spacing.lg },
-  backLabel: { ...typography.label, color: colors.textSecondary, marginBottom: spacing.lg },
-  body: { flex: 1 },
-  kicker: { ...typography.kicker, color: colors.textTertiary, marginBottom: spacing.md },
-  title: { ...typography.title, fontSize: 44, color: colors.text },
-  subtitle: { ...typography.body, color: colors.textSecondary, marginTop: spacing.sm, marginBottom: spacing.xl, lineHeight: 22, maxWidth: 340 },
-  error: { color: colors.pink, fontSize: 14, marginBottom: spacing.md },
-  cta: { backgroundColor: ACCENT, borderRadius: radii.full, paddingVertical: spacing.md + 2, alignItems: 'center' },
-  ctaPressed: { opacity: 0.85, transform: [{ scale: 0.99 }] },
-  ctaLabel: { ...typography.label, fontSize: 16, color: colors.bg },
+  sentTitle: { fontFamily: fonts.display700, fontSize: 26, color: colors.text },
 })

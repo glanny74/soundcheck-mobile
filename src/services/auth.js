@@ -50,17 +50,21 @@ function getQueryParams(input) {
  * Ouvre une session à partir d'une URL de retour (deep link email ou OAuth).
  * On en extrait les tokens (flux implicite) et on appelle setSession.
  * Exporté pour être réutilisé par l'AuthContext (liens email) et par Google.
+ *
+ * @returns {{ session, type } | null} - `type` vaut 'recovery' quand l'URL vient
+ *   d'un lien « mot de passe oublié » (il faut alors afficher l'écran de saisie
+ *   du nouveau mot de passe). null si l'URL n'est pas un retour d'auth.
  */
 export async function createSessionFromUrl(url) {
   const { params, errorCode } = getQueryParams(url)
   if (errorCode) throw new Error(errorCode)
 
-  const { access_token, refresh_token } = params
+  const { access_token, refresh_token, type } = params
   if (!access_token) return null // l'URL n'est pas un retour d'auth, on ignore
 
   const { data, error } = await supabase.auth.setSession({ access_token, refresh_token })
   if (error) throw error
-  return data.session
+  return { session: data.session, type: type ?? null }
 }
 
 /**
@@ -83,7 +87,8 @@ export async function signInWithGoogle() {
 
   const result = await WebBrowser.openAuthSessionAsync(data?.url ?? '', redirectTo)
   if (result.type === 'success') {
-    return await createSessionFromUrl(result.url)
+    const created = await createSessionFromUrl(result.url)
+    return created?.session ?? null
   }
   // type 'cancel'/'dismiss' = l'utilisateur a fermé le navigateur.
   return null
@@ -95,16 +100,21 @@ export async function signInWithGoogle() {
  * @returns {boolean} needsConfirmation - true si un mail de confirmation a été
  *   envoyé et qu'aucune session n'est encore ouverte (cas standard).
  */
-export async function signUpWithEmail({ email, password, username }) {
+export async function signUpWithEmail({ email, password, username, firstName, lastName }) {
   if (await isUsernameTaken(username)) {
     throw new Error("Ce nom d'utilisateur est déjà pris.")
   }
+
+  // Nom complet « Prénom Nom » (colonne full_name), comme le web. Le pseudo
+  // reste distinct : c'est lui qu'on affiche en jeu.
+  const fullName = [firstName, lastName].map((s) => (s || '').trim()).filter(Boolean).join(' ')
 
   const { data, error } = await supabase.auth.signUp({
     email,
     password,
     options: {
-      data: { username }, // lu par le trigger handle_new_user -> profiles.username
+      // lu par le trigger handle_new_user -> profiles.username / full_name
+      data: { username, full_name: fullName },
       emailRedirectTo: redirectUrl(),
     },
   })
@@ -116,6 +126,24 @@ export async function signUpWithEmail({ email, password, username }) {
 /** Connexion par email + mot de passe. */
 export async function signInWithEmail({ email, password }) {
   const { data, error } = await supabase.auth.signInWithPassword({ email, password })
+  if (error) throw error
+  return data.user
+}
+
+/**
+ * Garantit une session pour un invité qui veut jouer en ligne (comme le web).
+ * Les salons s'appuient sur auth.uid() côté serveur : un invité ouvre donc une
+ * session ANONYME (pas d'email, pas de profil, rien n'est sauvegardé).
+ * Si une session existe déjà (compte, ou invité revenu plus tard), on la
+ * réutilise : pas de nouvel utilisateur anonyme à chaque partie.
+ */
+export async function ensureGuestSession() {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession()
+  if (session) return session.user
+
+  const { data, error } = await supabase.auth.signInAnonymously()
   if (error) throw error
   return data.user
 }
@@ -156,6 +184,10 @@ export function traduireErreur(err) {
   if (/Invalid login credentials/i.test(msg)) return 'Email ou mot de passe incorrect.'
   if (/Email not confirmed/i.test(msg)) return 'Confirme ton email avant de te connecter (vérifie ta boîte mail).'
   if (/already registered/i.test(msg)) return 'Un compte existe déjà avec cet email.'
-  if (/rate limit/i.test(msg)) return 'Trop de tentatives. Réessaie dans un instant.'
+  if (/rate limit|too many requests/i.test(msg) || err?.status === 429) return 'Trop de tentatives. Réessaie dans quelques minutes.'
+  if (/password should be at least/i.test(msg)) return 'Mot de passe trop faible (min 6 caractères).'
+  if (/different from the old password/i.test(msg)) return "Choisis un mot de passe différent de l'ancien."
+  if (/invalid email|unable to validate email/i.test(msg)) return 'Email invalide.'
+  if (/network request failed|failed to fetch/i.test(msg)) return 'Problème de connexion réseau.'
   return msg || 'Une erreur est survenue. Réessaie.'
 }

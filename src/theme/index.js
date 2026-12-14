@@ -1,41 +1,62 @@
 /*
   Thème centralisé de l'application mobile.
   ---------------------------------------------------------------------------
-  But : un seul endroit qui décrit l'identité visuelle (couleurs, espacements,
-  rayons, échelle typographique). Tous les écrans piochent ici plutôt que de
-  coder des valeurs « en dur » — on garde ainsi une cohérence totale et on
-  peut faire évoluer le design global en touchant un seul fichier.
+  Reprend la refonte d'interface du web (src/index.css) : un seul accent (vert),
+  pas de halos ni de dégradés, style magazine allégé. Chaque mode garde sa
+  couleur uniquement en « petite touche » (pastille), la sélection est en vert.
 
-  La palette reprend la charte editorial de SoundCheck (cf. CLAUDE.md du web)
-  mais sera affinée pour le mobile au fil du projet.
+  Polices (comme le web), chargées dans app/_layout.js :
+   - Bricolage Grotesque : titres « display »
+   - Space Grotesk       : texte courant
+   - Instrument Serif    : italique d'accent éditorial (« joueurs. », « 01 »…)
+  En React Native, une police personnalisée = une famille PAR graisse : on
+  choisit donc la graisse via la famille (fonts.display800…), pas fontWeight.
 */
 
-// Palette de couleurs. Chaque écran a une couleur dominante différente
-// (vert = accueil, bleu = setup, violet = modes, etc.).
 export const colors = {
   // Fonds, du plus profond au plus clair
   bg: '#0A0A0A',
   card: '#181818',
   elevated: '#232323',
 
-  // Accents (un par univers d'écran)
-  green: '#1DB954', // accueil / validation
-  purple: '#A855F7', // sélection des modes
-  pink: '#EC4899', // résultats
-  blue: '#3B82F6', // configuration joueurs
-  otaku: '#DC2626', // mode Otaku
+  // Accent unique de l'interface
+  green: '#1DB954',
+  greenHover: '#1ED760',
 
-  // Textes, par ordre d'importance décroissante
+  // Couleurs des modes / joueurs (petites touches uniquement)
+  purple: '#A855F7',
+  pink: '#EC4899',
+  blue: '#3B82F6',
+  otaku: '#DC2626',
+
+  // Textes, par ordre d'importance décroissante (contraste ≥ 4.5:1 sur noir)
   text: '#FFFFFF',
-  textSecondary: '#B3B3B3',
-  textTertiary: '#6B6B6B',
+  textSecondary: '#B7B7BD',
+  textTertiary: '#9A9AA2',
+  textMuted: '#6B7280',
 
-  // Bordures discrètes
-  border: 'rgba(255, 255, 255, 0.08)',
+  // Erreur, distincte de l'accent rose
+  danger: '#FB7185',
+
+  // Bordures (blanc à faible opacité, comme border-white/5…/15 du web)
+  border: 'rgba(255, 255, 255, 0.10)',
+  borderSoft: 'rgba(255, 255, 255, 0.05)',
+  borderStrong: 'rgba(255, 255, 255, 0.15)',
+  greenSoft: 'rgba(29, 185, 84, 0.10)',
+  greenSofter: 'rgba(29, 185, 84, 0.15)',
+}
+
+export const fonts = {
+  display600: 'BricolageGrotesque_600SemiBold',
+  display700: 'BricolageGrotesque_700Bold',
+  display800: 'BricolageGrotesque_800ExtraBold',
+  sans400: 'SpaceGrotesk_400Regular',
+  sans500: 'SpaceGrotesk_500Medium',
+  sans600: 'SpaceGrotesk_600SemiBold',
+  serifItalic: 'InstrumentSerif_400Regular_Italic',
 }
 
 // Échelle d'espacement basée sur un pas de 4 px.
-// On l'utilise pour les marges, paddings et gaps afin d'avoir un rythme régulier.
 export const spacing = {
   xs: 4,
   sm: 8,
@@ -46,29 +67,62 @@ export const spacing = {
   xxxl: 64,
 }
 
-// Rayons d'arrondi (8–24 px selon la charte).
 export const radii = {
   sm: 8,
   md: 12,
   lg: 16,
   xl: 24,
-  full: 999, // pour les éléments parfaitement ronds (pastilles, boutons pleins)
+  full: 999,
 }
 
-// Échelle typographique. Pour l'instant on s'appuie sur les polices système ;
-// on branchera Bricolage Grotesque / Space Grotesk via @expo-google-fonts plus tard,
-// en gardant exactement ces tailles/poids.
-export const typography = {
-  // Très gros titres « display » (style magazine)
-  display: { fontSize: 56, fontWeight: '800', letterSpacing: -2, lineHeight: 56 },
-  title: { fontSize: 34, fontWeight: '800', letterSpacing: -1 },
-  heading: { fontSize: 22, fontWeight: '700', letterSpacing: -0.5 },
-  body: { fontSize: 16, fontWeight: '400' },
-  label: { fontSize: 14, fontWeight: '600' },
-  // Petit label en capitales espacées (les « kickers » editorial)
-  kicker: { fontSize: 12, fontWeight: '600', letterSpacing: 4 },
+/*
+  Presets typographiques (équivalents des classes du web).
+   - label  : petites capitales espacées (.label)
+   - serif  : italique éditorial (.serif-italic)
+   - body   : texte courant
+   - hero   : grand titre d'écran (font-display extrabold, interlignage serré)
+*/
+export const type = {
+  label: {
+    fontFamily: fonts.sans500,
+    fontSize: 12,
+    lineHeight: 17,
+    letterSpacing: 1.4,
+    textTransform: 'uppercase',
+    color: colors.textTertiary,
+  },
+  serif: {
+    fontFamily: fonts.serifItalic,
+    fontWeight: '400',
+    textTransform: 'none',
+    letterSpacing: 0,
+  },
+  body: {
+    fontFamily: fonts.sans400,
+    fontSize: 17,
+    lineHeight: 26,
+    color: colors.textSecondary,
+  },
+  small: {
+    fontFamily: fonts.sans400,
+    fontSize: 14,
+    lineHeight: 20,
+    color: colors.textTertiary,
+  },
+  hero: {
+    fontFamily: fonts.display800,
+    fontSize: 48,
+    lineHeight: 46,
+    letterSpacing: -1.4,
+    color: colors.text,
+  },
+  heading: {
+    fontFamily: fonts.display700,
+    fontSize: 24,
+    lineHeight: 28,
+    color: colors.text,
+  },
 }
 
-// Export groupé pratique : import { theme } from '...'
-export const theme = { colors, spacing, radii, typography }
+export const theme = { colors, fonts, spacing, radii, type }
 export default theme

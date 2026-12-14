@@ -24,7 +24,8 @@
     "plugins": [
       "expo-router",
       "expo-web-browser",
-      "expo-asset"
+      "expo-asset",
+      "expo-font"
     ]
   }
 }

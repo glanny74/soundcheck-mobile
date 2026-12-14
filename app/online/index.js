@@ -1,44 +1,71 @@
 /*
   Écran d'entrée du multijoueur EN LIGNE (route « /online »).
   ---------------------------------------------------------------------------
-  Porté de OnlineHome.jsx (web), adapté en React Native.
-  Deux actions : créer un salon (on devient l'hôte) ou en rejoindre un via son
-  code à 5 chiffres. Réservé aux connectés (le gating est fait en amont sur
-  l'accueil ; ici on suppose une session valide — les RPC l'exigent de toute
-  façon).
+  Porté de OnlineHome.jsx (web). Deux actions : créer un salon (on devient
+  l'hôte) ou en rejoindre un via son code à 5 chiffres.
+
+  Ouvert aux comptes ET aux invités, comme le web :
+   - un compte joue sous le pseudo de son profil ;
+   - un invité choisit d'abord son nom de joueur (mémorisé sur le téléphone).
+     Au moment de créer/rejoindre, on lui ouvre une session ANONYME Supabase
+     (ensureGuestSession) : le serveur a besoin d'un auth.uid() pour
+     l'identifier dans le salon.
 */
 
-import { useState } from 'react'
-import {
-  View,
-  Text,
-  TextInput,
-  Pressable,
-  StyleSheet,
-  KeyboardAvoidingView,
-  Platform,
-  ActivityIndicator,
-} from 'react-native'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { useEffect, useState } from 'react'
+import { View, Text, TextInput, StyleSheet } from 'react-native'
 import { router } from 'expo-router'
-import { colors, spacing, radii, typography } from '../../src/theme'
-import { createRoom, joinRoom } from '../../src/realtime/roomService'
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import { colors, fonts, spacing, type } from '../../src/theme'
+import { useAuth } from '../../src/contexts/AuthContext'
 import { useOnline } from '../../src/contexts/OnlineContext'
+import { createRoom, joinRoom } from '../../src/realtime/roomService'
+import { ensureGuestSession } from '../../src/services/auth'
+import { Button, ErrorText, Label, OrSeparator, Screen, ScreenHeader, Serif } from '../../src/components/ui'
+
+const GUEST_NAME_KEY = 'sc_guest_name'
+const NAME_MIN = 2
+const NAME_MAX = 20
 
 export default function OnlineHomeScreen() {
-  const insets = useSafeAreaInsets()
+  const { user, profile } = useAuth()
   const { setRoom } = useOnline()
-
+  const isGuest = !user
+  const [guestName, setGuestName] = useState('')
   const [code, setCode] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('') // '' | 'create' | 'join'
+  const [focus, setFocus] = useState('')
+
+  useEffect(() => {
+    AsyncStorage.getItem(GUEST_NAME_KEY)
+      .then((v) => v && setGuestName(v))
+      .catch(() => {})
+  }, [])
+
+  // Renvoie le nom à transmettre (undefined pour un compte), ou null si le
+  // nom d'invité est invalide.
+  async function prepare() {
+    if (!isGuest) return undefined
+    const name = guestName.trim()
+    if (name.length < NAME_MIN || name.length > NAME_MAX) {
+      setError(`Choisis un nom de joueur (${NAME_MIN} à ${NAME_MAX} caractères).`)
+      return null
+    }
+    AsyncStorage.setItem(GUEST_NAME_KEY, name).catch(() => {})
+    await ensureGuestSession()
+    return name
+  }
 
   async function handleCreate() {
     setError('')
     setLoading('create')
     try {
-      const room = await createRoom()
+      const name = await prepare()
+      if (name === null) return setLoading('')
+      const room = await createRoom(name)
       setRoom(room)
+      setLoading('')
       router.push('/online/lobby')
     } catch (err) {
       setError(traduireErreur(err))
@@ -55,8 +82,11 @@ export default function OnlineHomeScreen() {
     }
     setLoading('join')
     try {
-      const room = await joinRoom(clean)
+      const name = await prepare()
+      if (name === null) return setLoading('')
+      const room = await joinRoom(clean, name)
       setRoom(room)
+      setLoading('')
       router.push('/online/lobby')
     } catch (err) {
       setError(traduireErreur(err))
@@ -65,134 +95,111 @@ export default function OnlineHomeScreen() {
   }
 
   return (
-    <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <View style={[styles.container, { paddingTop: insets.top + spacing.md, paddingBottom: insets.bottom + spacing.lg }]}>
-        {/* En-tête */}
-        <View style={styles.header}>
-          <Pressable onPress={() => router.back()} hitSlop={12}>
-            <Text style={styles.backLabel}>‹ Retour</Text>
-          </Pressable>
-        </View>
+    <Screen keyboard>
+      <ScreenHeader onBack={() => router.back()} />
 
-        <View style={styles.hero}>
-          <Text style={styles.kicker}>MULTIJOUEUR EN LIGNE</Text>
-          <Text style={styles.title}>
-            Jouez <Text style={styles.accent}>ensemble.</Text>
+      <Text style={[type.label, { marginTop: spacing.xxl, marginBottom: spacing.md }]}>
+        Multijoueur <Serif color={colors.textSecondary} style={{ fontSize: 15 }}>en ligne</Serif>
+      </Text>
+      <Text style={[type.hero, { fontSize: 48, lineHeight: 48 }]}>
+        Jouez{' '}
+        <Serif color={colors.green} style={{ fontSize: 50 }}>
+          ensemble.
+        </Serif>
+      </Text>
+      <Text style={[type.body, { marginTop: spacing.lg }]}>
+        Chacun sur son écran. Crée un salon et partage le code, ou rejoins une partie existante.
+      </Text>
+
+      {isGuest ? (
+        <View style={{ marginTop: spacing.xxl }}>
+          <Label style={{ marginBottom: spacing.sm }}>Ton nom de joueur</Label>
+          <TextInput
+            value={guestName}
+            onChangeText={(v) => setGuestName(v.slice(0, NAME_MAX))}
+            placeholder="Ex : Max"
+            placeholderTextColor={colors.textTertiary}
+            selectionColor={colors.green}
+            autoComplete="nickname"
+            autoCorrect={false}
+            onFocus={() => setFocus('name')}
+            onBlur={() => setFocus('')}
+            style={[styles.nameInput, focus === 'name' && { borderBottomColor: colors.green }]}
+          />
+          <Text style={[type.small, { fontSize: 13, marginTop: spacing.sm }]}>
+            Sans compte, tes parties ne sont pas enregistrées dans un historique.
           </Text>
-          <Text style={styles.subtitle}>
-            Chacun sur son écran. Crée un salon et partage le code, ou rejoins
-            une partie existante.
-          </Text>
-
-          {/* Créer un salon */}
-          <Pressable
-            style={({ pressed }) => [styles.cta, pressed && styles.ctaPressed, !!loading && styles.disabled]}
-            onPress={handleCreate}
-            disabled={!!loading}
-          >
-            {loading === 'create' ? (
-              <ActivityIndicator color={colors.bg} />
-            ) : (
-              <Text style={styles.ctaLabel}>Créer un salon</Text>
-            )}
-          </Pressable>
-
-          {/* Séparateur */}
-          <View style={styles.separator}>
-            <View style={styles.line} />
-            <Text style={styles.or}>OU</Text>
-            <View style={styles.line} />
-          </View>
-
-          {/* Rejoindre avec un code */}
-          <Text style={styles.fieldLabel}>REJOINDRE AVEC UN CODE</Text>
-          <View style={styles.joinRow}>
-            <TextInput
-              style={styles.codeInput}
-              value={code}
-              onChangeText={(t) => setCode(t.replace(/\D/g, '').slice(0, 5))}
-              placeholder="• • • • •"
-              placeholderTextColor={colors.textTertiary}
-              keyboardType="number-pad"
-              maxLength={5}
-              selectionColor={colors.green}
-            />
-            <Pressable
-              style={({ pressed }) => [styles.joinBtn, pressed && styles.ctaPressed, !!loading && styles.disabled]}
-              onPress={handleJoin}
-              disabled={!!loading}
-            >
-              {loading === 'join' ? (
-                <ActivityIndicator color={colors.bg} />
-              ) : (
-                <Text style={styles.ctaLabel}>Rejoindre</Text>
-              )}
-            </Pressable>
-          </View>
-
-          {error ? <Text style={styles.error}>{error}</Text> : null}
         </View>
-      </View>
-    </KeyboardAvoidingView>
+      ) : (
+        <Text style={[type.small, { marginTop: spacing.xxl, fontSize: 15 }]}>
+          Tu joues en tant que{' '}
+          <Text style={{ fontFamily: fonts.display700, color: colors.text }}>{profile?.username || 'toi'}</Text>
+        </Text>
+      )}
+
+      <Button
+        label={loading === 'create' ? 'Création…' : 'Créer un salon'}
+        onPress={handleCreate}
+        disabled={!!loading}
+        style={{ marginTop: spacing.xl }}
+      />
+
+      <OrSeparator style={{ marginVertical: spacing.xl }} />
+
+      <Label style={{ marginBottom: spacing.sm }}>Rejoindre avec un code</Label>
+      <TextInput
+        value={code}
+        onChangeText={(v) => setCode(v.replace(/\D/g, '').slice(0, 5))}
+        placeholder="• • • • •"
+        placeholderTextColor={colors.textTertiary}
+        selectionColor={colors.green}
+        keyboardType="number-pad"
+        maxLength={5}
+        onFocus={() => setFocus('code')}
+        onBlur={() => setFocus('')}
+        onSubmitEditing={handleJoin}
+        style={[styles.codeInput, focus === 'code' && { borderBottomColor: colors.green }]}
+      />
+      <Button
+        variant="secondary"
+        label={loading === 'join' ? 'Connexion…' : 'Rejoindre'}
+        onPress={handleJoin}
+        disabled={!!loading}
+        style={{ marginTop: spacing.lg }}
+      />
+
+      <ErrorText style={{ marginTop: spacing.lg }}>{error}</ErrorText>
+    </Screen>
   )
 }
 
-// Traduit les erreurs serveur courantes en messages clairs.
 function traduireErreur(err) {
   const msg = err?.message || 'Une erreur est survenue.'
   if (/introuvable/i.test(msg)) return 'Aucun salon avec ce code.'
   if (/déjà commencé/i.test(msg)) return 'Cette partie a déjà commencé.'
   if (/complet/i.test(msg)) return 'Ce salon est complet.'
-  if (/connexion requise/i.test(msg) || /JWT|auth/i.test(msg)) return 'Tu dois être connecté pour jouer en ligne.'
+  if (/anonymous sign-ins are disabled/i.test(msg)) return 'Le jeu en ligne sans compte est momentanément indisponible.'
+  if (/connexion requise/i.test(msg)) return 'Session introuvable, réessaie.'
+  if (/network request failed/i.test(msg)) return 'Problème de connexion réseau.'
   return msg
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1, backgroundColor: colors.bg },
-  container: { flex: 1, backgroundColor: colors.bg, paddingHorizontal: spacing.lg },
-  header: { flexDirection: 'row', alignItems: 'center', marginBottom: spacing.lg },
-  backLabel: { ...typography.label, color: colors.textSecondary },
-
-  hero: { flex: 1, justifyContent: 'center' },
-  kicker: { ...typography.kicker, color: colors.textTertiary, marginBottom: spacing.md },
-  title: { ...typography.title, fontSize: 52, lineHeight: 54, color: colors.text },
-  accent: { color: colors.green },
-  subtitle: { ...typography.body, color: colors.textSecondary, marginTop: spacing.lg, maxWidth: 320, lineHeight: 22 },
-
-  cta: {
-    marginTop: spacing.xl,
-    backgroundColor: colors.green,
-    borderRadius: radii.full,
-    paddingVertical: spacing.md + 2,
-    alignItems: 'center',
-  },
-  ctaPressed: { opacity: 0.85, transform: [{ scale: 0.99 }] },
-  disabled: { opacity: 0.5 },
-  ctaLabel: { ...typography.label, fontSize: 16, color: colors.bg },
-
-  separator: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, marginVertical: spacing.xl },
-  line: { flex: 1, height: 1, backgroundColor: colors.border },
-  or: { fontSize: 11, letterSpacing: 3, color: colors.textTertiary, fontWeight: '600' },
-
-  fieldLabel: { fontSize: 10, letterSpacing: 3, color: colors.textTertiary, fontWeight: '600', marginBottom: spacing.md },
-  joinRow: { flexDirection: 'row', alignItems: 'flex-end', gap: spacing.md },
-  codeInput: {
-    flex: 1,
+  nameInput: {
+    color: colors.text,
+    fontFamily: fonts.display700,
+    fontSize: 24,
+    paddingVertical: spacing.sm,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
+  },
+  codeInput: {
     color: colors.text,
-    fontSize: 28,
-    fontWeight: '700',
-    letterSpacing: 8,
+    fontFamily: fonts.display700,
+    fontSize: 30,
+    letterSpacing: 12,
     paddingVertical: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
   },
-  joinBtn: {
-    backgroundColor: colors.green,
-    borderRadius: radii.full,
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.lg,
-    alignItems: 'center',
-  },
-
-  error: { color: colors.pink, fontSize: 14, marginTop: spacing.lg },
 })

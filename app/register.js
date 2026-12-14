@@ -1,55 +1,52 @@
 /*
-  Écran d'inscription (route « /register »).
-  Pseudo + email + mot de passe via Supabase. La confirmation d'email étant
-  activée, l'inscription n'ouvre PAS de session : on affiche « vérifie ta boîte
-  mail ». Le lien de confirmation rouvrira l'app et ouvrira la session
-  (géré par AuthContext via le deep link).
+  Écran d'inscription (route « /register ») — porté de Register.jsx (web).
+  Prénom + nom, pseudo (affiché en jeu), email, mot de passe. Après
+  l'inscription : « Vérifie ta boîte mail. » (lien de confirmation), avec la
+  possibilité de renvoyer le lien.
 */
 
 import { useState } from 'react'
-import {
-  View,
-  Text,
-  Pressable,
-  StyleSheet,
-  ScrollView,
-  KeyboardAvoidingView,
-  Platform,
-  ActivityIndicator,
-} from 'react-native'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { View, Text, StyleSheet } from 'react-native'
 import { router } from 'expo-router'
-import { colors, spacing, radii, typography } from '../src/theme'
-import Field from '../src/components/Field'
+import { colors, fonts, spacing, type } from '../src/theme'
+import AuthLayout from '../src/components/AuthLayout'
 import GoogleButton from '../src/components/GoogleButton'
+import { Button, ErrorText, FieldLine, Label, OrSeparator, Serif } from '../src/components/ui'
 import { signUpWithEmail, resendConfirmationEmail, traduireErreur } from '../src/services/auth'
 
-const ACCENT = colors.purple
-
 export default function RegisterScreen() {
-  const insets = useSafeAreaInsets()
+  const [firstName, setFirstName] = useState('')
+  const [lastName, setLastName] = useState('')
   const [username, setUsername] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const [sent, setSent] = useState(false) // true = mail de confirmation envoyé
+  const [sent, setSent] = useState(false)
+  const [resent, setResent] = useState(false)
 
   const handleRegister = async () => {
+    setError('')
+    const f = firstName.trim()
+    const l = lastName.trim()
+    if (!f || !l) return setError('Renseigne ton prénom et ton nom.')
     const u = username.trim()
     if (u.length < 3) return setError('Le pseudo doit faire au moins 3 caractères.')
-    if (!email.trim()) return setError('Renseigne ton email.')
+    if (!/^[a-zA-Z0-9_-]+$/.test(u)) return setError('Pseudo : lettres, chiffres, tirets et underscores uniquement.')
+    if (!email.trim() || !email.includes('@')) return setError('Email invalide.')
     if (password.length < 6) return setError('Le mot de passe doit faire au moins 6 caractères.')
 
-    setError('')
     setLoading(true)
     try {
-      const needsConfirmation = await signUpWithEmail({ email: email.trim(), password, username: u })
-      if (needsConfirmation) {
-        setSent(true)
-      } else {
-        router.replace('/') // confirmation désactivée : connecté directement
-      }
+      const needsConfirmation = await signUpWithEmail({
+        email: email.trim(),
+        password,
+        username: u,
+        firstName: f,
+        lastName: l,
+      })
+      if (needsConfirmation) setSent(true)
+      else router.dismissAll() // confirmation désactivée : connecté directement
     } catch (err) {
       setError(traduireErreur(err))
     } finally {
@@ -57,127 +54,121 @@ export default function RegisterScreen() {
     }
   }
 
-  // Écran de confirmation après inscription réussie.
-  if (sent) {
-    return (
-      <View style={[styles.container, styles.centered, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-        <Text style={styles.kicker}>INSCRIPTION</Text>
-        <Text style={styles.title}>
-          Vérifie tes <Text style={{ color: ACCENT }}>mails.</Text>
-        </Text>
-        <Text style={[styles.subtitle, { textAlign: 'center' }]}>
-          On a envoyé un lien de confirmation à {email.trim()}. Clique dessus pour activer ton compte, puis reviens ici.
-        </Text>
-        <Pressable
-          style={({ pressed }) => [styles.secondary, pressed && styles.ctaPressed]}
-          onPress={() => resendConfirmationEmail(email.trim()).catch(() => {})}
-        >
-          <Text style={styles.secondaryLabel}>Renvoyer le lien</Text>
-        </Pressable>
-        <Pressable onPress={() => router.replace('/login')} hitSlop={8} style={styles.linkRow}>
-          <Text style={styles.linkMuted}>
-            Déjà confirmé ? <Text style={{ color: ACCENT }}>Se connecter</Text>
-          </Text>
-        </Pressable>
-      </View>
-    )
-  }
+  const footer = (
+    <Text style={styles.footerText}>
+      Déjà inscrit ?{' '}
+      <Text style={styles.footerLink} onPress={() => router.replace('/login')}>
+        Se connecter
+      </Text>
+    </Text>
+  )
 
   return (
-    <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <View style={[styles.container, { paddingTop: insets.top + spacing.md, paddingBottom: insets.bottom + spacing.md }]}>
-        <Pressable onPress={() => router.back()} hitSlop={12}>
-          <Text style={styles.backLabel}>‹ Retour</Text>
-        </Pressable>
-
-        <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.body}>
-          <Text style={styles.kicker}>SOUNDCHECK</Text>
-          <Text style={styles.title}>
-            Inscription<Text style={{ color: ACCENT }}>.</Text>
+    <AuthLayout
+      step="inscription"
+      title="Créer un"
+      italicWord="compte."
+      description="Quelques secondes pour rejoindre la communauté SoundCheck."
+      onBack={sent ? () => router.replace('/login') : () => router.back()}
+      backLabel={sent ? 'Aller à la connexion' : 'Retour'}
+      footer={footer}
+    >
+      {sent ? (
+        <View style={{ gap: spacing.md }}>
+          <Label color={colors.green}>
+            Inscription — <Serif color={colors.textSecondary} style={{ fontSize: 15 }}>presque fini</Serif>
+          </Label>
+          <Text style={styles.sentTitle}>Vérifie ta boîte mail.</Text>
+          <Text style={[type.body, { fontSize: 15, lineHeight: 22 }]}>
+            On a envoyé un lien de confirmation à{' '}
+            <Text style={{ fontFamily: fonts.sans600, color: colors.text }}>{email.trim()}</Text>. Clique dessus pour
+            activer ton compte, puis reviens te connecter. Pense à vérifier ton dossier spam.
           </Text>
-          <Text style={styles.subtitle}>Crée ton compte pour sauvegarder tes parties.</Text>
-
-          <View style={styles.form}>
-            <Field
-              label="PSEUDO"
-              accent={ACCENT}
-              placeholder="ton pseudo"
+          <Button
+            variant="secondary"
+            label={resent ? 'Lien renvoyé' : 'Renvoyer le lien'}
+            disabled={resent}
+            onPress={() =>
+              resendConfirmationEmail(email.trim())
+                .then(() => setResent(true))
+                .catch((err) => setError(traduireErreur(err)))
+            }
+            style={{ marginTop: spacing.sm }}
+          />
+          <ErrorText>{error}</ErrorText>
+        </View>
+      ) : (
+        <>
+          <View style={{ gap: spacing.lg }}>
+            <View style={{ flexDirection: 'row', gap: spacing.md }}>
+              <FieldLine
+                label="Prénom"
+                value={firstName}
+                onChangeText={setFirstName}
+                placeholder="Prénom"
+                maxLength={40}
+                autoComplete="given-name"
+                textContentType="givenName"
+                style={{ flex: 1 }}
+              />
+              <FieldLine
+                label="Nom"
+                value={lastName}
+                onChangeText={setLastName}
+                placeholder="Nom"
+                maxLength={40}
+                autoComplete="family-name"
+                textContentType="familyName"
+                style={{ flex: 1 }}
+              />
+            </View>
+            <FieldLine
+              label="Pseudo"
               value={username}
               onChangeText={setUsername}
+              placeholder="ton_pseudo"
+              maxLength={20}
               autoCapitalize="none"
               autoCorrect={false}
-              maxLength={20}
+              autoComplete="username"
             />
-            <Field
-              label="EMAIL"
-              accent={ACCENT}
-              placeholder="ton@email.com"
+            <FieldLine
+              label="Email"
               value={email}
               onChangeText={setEmail}
+              placeholder="toi@exemple.com"
               autoCapitalize="none"
               autoCorrect={false}
               keyboardType="email-address"
               textContentType="emailAddress"
+              autoComplete="email"
             />
-            <Field
-              label="MOT DE PASSE"
-              accent={ACCENT}
-              placeholder="6 caractères minimum"
+            <FieldLine
+              label="Mot de passe (min 6)"
               value={password}
               onChangeText={setPassword}
+              placeholder="••••••••"
               secureTextEntry
               textContentType="newPassword"
+              autoComplete="new-password"
             />
-
-            {error ? <Text style={styles.error}>{error}</Text> : null}
-
-            <Pressable
-              style={({ pressed }) => [styles.cta, pressed && styles.ctaPressed]}
+            <ErrorText>{error}</ErrorText>
+            <Button
+              label={loading ? 'Création…' : 'Créer mon compte'}
               onPress={handleRegister}
               disabled={loading}
-            >
-              {loading ? <ActivityIndicator color={colors.bg} /> : <Text style={styles.ctaLabel}>Créer mon compte</Text>}
-            </Pressable>
-
-            <View style={styles.divider}>
-              <View style={styles.dividerLine} />
-              <Text style={styles.dividerText}>ou</Text>
-              <View style={styles.dividerLine} />
-            </View>
-
-            <GoogleButton onError={setError} />
-
-            <Pressable onPress={() => router.replace('/login')} hitSlop={8} style={styles.linkRow}>
-              <Text style={styles.linkMuted}>
-                Déjà un compte ? <Text style={{ color: ACCENT }}>Se connecter</Text>
-              </Text>
-            </Pressable>
+            />
           </View>
-        </ScrollView>
-      </View>
-    </KeyboardAvoidingView>
+          <OrSeparator style={{ marginVertical: spacing.lg }} />
+          <GoogleButton onError={setError} disabled={loading} />
+        </>
+      )}
+    </AuthLayout>
   )
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1, backgroundColor: colors.bg },
-  container: { flex: 1, backgroundColor: colors.bg, paddingHorizontal: spacing.lg },
-  centered: { alignItems: 'center', justifyContent: 'center' },
-  backLabel: { ...typography.label, color: colors.textSecondary, marginBottom: spacing.lg },
-  body: { paddingBottom: spacing.xxl },
-  kicker: { ...typography.kicker, color: colors.textTertiary, marginBottom: spacing.md },
-  title: { ...typography.title, fontSize: 48, color: colors.text },
-  subtitle: { ...typography.body, color: colors.textSecondary, marginTop: spacing.sm, marginBottom: spacing.xl, lineHeight: 22, maxWidth: 340 },
-  form: {},
-  error: { color: colors.pink, fontSize: 14, marginBottom: spacing.md },
-  cta: { backgroundColor: ACCENT, borderRadius: radii.full, paddingVertical: spacing.md + 2, alignItems: 'center', marginTop: spacing.sm },
-  ctaPressed: { opacity: 0.85, transform: [{ scale: 0.99 }] },
-  ctaLabel: { ...typography.label, fontSize: 16, color: colors.bg },
-  divider: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, marginVertical: spacing.lg },
-  dividerLine: { flex: 1, height: 1, backgroundColor: colors.border },
-  dividerText: { color: colors.textTertiary, fontSize: 12 },
-  secondary: { borderWidth: 1, borderColor: colors.border, borderRadius: radii.full, paddingVertical: spacing.md, paddingHorizontal: spacing.xl, marginTop: spacing.xl },
-  secondaryLabel: { ...typography.label, color: colors.text },
-  linkRow: { marginTop: spacing.lg, alignItems: 'center' },
-  linkMuted: { color: colors.textTertiary, fontSize: 14 },
+  sentTitle: { fontFamily: fonts.display700, fontSize: 26, color: colors.text },
+  footerText: { fontFamily: fonts.sans400, fontSize: 15, color: colors.textSecondary },
+  footerLink: { fontFamily: fonts.sans500, color: colors.green, textDecorationLine: 'underline' },
 })

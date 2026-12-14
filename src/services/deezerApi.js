@@ -11,6 +11,8 @@
   par expo-audio).
 */
 
+import AsyncStorage from '@react-native-async-storage/async-storage'
+
 const API_BASE = 'https://api.deezer.com'
 
 // Appel HTTP + parse JSON + gestion d'erreur.
@@ -94,12 +96,40 @@ export const AVAILABLE_LANGUAGES = [
   { id: 'all', label: 'Tous' },
 ]
 
-// Top titres d'un artiste à partir de son nom (recherche puis top tracks).
+/*
+  Cache nom d'artiste → id Deezer (comme le web). Les id ne changent pas : les
+  garder (en mémoire et sur le téléphone) évite une recherche par artiste à
+  chaque partie, soit la moitié des requêtes du mode Genre.
+*/
+const ARTIST_IDS_STORAGE_KEY = 'sc_artist_ids'
+let artistIdsPromise = null
+
+function loadArtistIds() {
+  if (!artistIdsPromise) {
+    artistIdsPromise = AsyncStorage.getItem(ARTIST_IDS_STORAGE_KEY)
+      .then((raw) => JSON.parse(raw) || {})
+      .catch(() => ({}))
+  }
+  return artistIdsPromise
+}
+
+async function getArtistIdByName(name) {
+  const ids = await loadArtistIds()
+  if (ids[name]) return ids[name]
+  const results = await searchArtist(name)
+  if (!results.length) return null
+  // On prend le premier résultat (le plus pertinent selon Deezer)
+  ids[name] = results[0].id
+  AsyncStorage.setItem(ARTIST_IDS_STORAGE_KEY, JSON.stringify(ids)).catch(() => {})
+  return ids[name]
+}
+
+// Top titres d'un artiste à partir de son nom (id en cache, puis top tracks).
 async function getTopTracksByArtistName(name, limit = 15) {
   try {
-    const results = await searchArtist(name)
-    if (!results.length) return []
-    return await getArtistTopTracks(results[0].id, limit)
+    const artistId = await getArtistIdByName(name)
+    if (!artistId) return []
+    return await getArtistTopTracks(artistId, limit)
   } catch (err) {
     console.warn(`Impossible de récupérer les tracks pour ${name} :`, err)
     return []

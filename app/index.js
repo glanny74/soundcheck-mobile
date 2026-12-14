@@ -1,169 +1,171 @@
 /*
-  Écran d'accueil (route « / »).
+  Écran d'accueil (route « / ») — porté de Welcome.jsx + Home.jsx (web).
   ---------------------------------------------------------------------------
-  Première impression de l'app. On reprend l'ADN editorial de SoundCheck
-  (typographie démesurée, noir maîtrisé, accent vert) mais pensé pour le mobile :
-  un grand titre, une accroche, et un appel à l'action large et facile à
-  atteindre au pouce.
-
-  Le bouton « Nouvelle partie » navigue vers l'écran de configuration des
-  joueurs via le router. Avec Expo Router, on déclenche la navigation avec
-  `router.push('/chemin')` — le chemin correspond au nom du fichier dans `app/`.
+  Deux visages, comme sur le web :
+   - personne de connecté et pas encore choisi le mode invité → « Bienvenue,
+     choisis ta voie. » : jouer sans compte, se connecter, créer un compte ;
+   - sinon (compte OU invité) → l'accueil : logo, description, Jouer en
+     local / Jouer en ligne, menu utilisateur et règles du jeu.
 */
 
-import { View, Text, Pressable, StyleSheet } from 'react-native'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { useEffect, useRef, useState } from 'react'
+import { View, Text, Pressable, StyleSheet, Animated } from 'react-native'
 import { router } from 'expo-router'
-import { colors, spacing, radii, typography } from '../src/theme'
+import { colors, fonts, spacing, type } from '../src/theme'
 import { useAuth } from '../src/contexts/AuthContext'
+import { useGame } from '../src/contexts/GameContext'
 import { signOutUser } from '../src/services/auth'
+import { MAX_PLAYERS, modesCountLabel, roundsLabel, SAMPLE_DURATION_S } from '../src/utils/gameRules'
+import { Button, Screen, Serif } from '../src/components/ui'
+import { LogoSymbol, LogoVertical } from '../src/components/ui/Logo'
+import UserMenu from '../src/components/ui/UserMenu'
+import { HowToPlay } from '../src/components/ui/Sheets'
 
-export default function HomeScreen() {
-  // insets = tailles des zones « sûres » (encoche en haut, barre gestuelle en bas)
-  const insets = useSafeAreaInsets()
-  // État d'authentification (le pseudo vient du profil étendu).
-  const { isAuthenticated, profile } = useAuth()
-
+// Montée + fondu à l'arrivée (équivalent des animations framer-motion du web).
+function FadeUp({ delay = 0, children, style }) {
+  const v = useRef(new Animated.Value(0)).current
+  useEffect(() => {
+    Animated.timing(v, { toValue: 1, duration: 600, delay, useNativeDriver: true }).start()
+  }, [v, delay])
   return (
-    <View
+    <Animated.View
       style={[
-        styles.container,
-        { paddingTop: insets.top + spacing.xl, paddingBottom: insets.bottom + spacing.lg },
+        style,
+        { opacity: v, transform: [{ translateY: v.interpolate({ inputRange: [0, 1], outputRange: [24, 0] }) }] },
       ]}
     >
-      {/* Barre du haut : statut d'authentification */}
-      <View style={styles.topBar}>
-        <Text style={styles.kicker}>BLIND TEST MUSICAL</Text>
-        {isAuthenticated ? (
-          <Pressable onPress={() => signOutUser().catch(() => {})} hitSlop={8}>
-            <Text style={styles.authName} numberOfLines={1}>
-              {profile?.username || 'Mon compte'} <Text style={styles.authAction}>· Quitter</Text>
-            </Text>
-          </Pressable>
-        ) : (
-          <Pressable onPress={() => router.push('/login')} hitSlop={8}>
-            <Text style={styles.authLink}>Se connecter</Text>
-          </Pressable>
-        )}
-      </View>
+      {children}
+    </Animated.View>
+  )
+}
 
-      {/* Titre display, occupe l'espace central */}
-      <View style={styles.hero}>
-        <Text style={styles.title}>Sound</Text>
-        <Text style={styles.title}>
-          Check<Text style={styles.accent}>.</Text>
-        </Text>
-        <Text style={styles.subtitle}>
-          Devine le titre avant les autres. Le premier qui buzze sur la bonne
-          réponse rafle la mise.
-        </Text>
-      </View>
-
-      {/* Zone d'actions, ancrée en bas pour le pouce */}
-      <View style={styles.actions}>
-        <Pressable
-          style={({ pressed }) => [styles.cta, pressed && styles.ctaPressed]}
-          onPress={() => router.push('/setup')}
-        >
-          <Text style={styles.ctaLabel}>Partie locale</Text>
-        </Pressable>
-
-        {/* Partie en ligne : réservée aux connectés (les RPC l'exigent). Sinon
-            on envoie vers la connexion. */}
-        <Pressable
-          style={({ pressed }) => [styles.ctaSecondary, pressed && styles.ctaPressed]}
-          onPress={() => router.push(isAuthenticated ? '/online' : '/login')}
-        >
-          <Text style={styles.ctaSecondaryLabel}>
-            Jouer en ligne{!isAuthenticated && <Text style={styles.ctaSecondaryHint}>  · connexion requise</Text>}
-          </Text>
-        </Pressable>
-      </View>
+function Signature() {
+  return (
+    <View style={styles.signature}>
+      <LogoSymbol size={32} />
+      <Serif color={colors.textSecondary} style={{ fontSize: 16 }}>
+        le blind test
+      </Serif>
     </View>
   )
 }
 
+function Welcome() {
+  const { enterGuestMode } = useAuth()
+  return (
+    <Screen>
+      <Signature />
+      <FadeUp style={{ marginTop: spacing.xxl }}>
+        <Text style={[type.hero, { fontSize: 56, lineHeight: 52 }]}>Bienvenue</Text>
+        <Text style={{ marginTop: spacing.sm, marginLeft: '6%' }}>
+          <Serif color={colors.textSecondary} style={{ fontSize: 30 }}>
+            choisis ta voie.
+          </Serif>
+        </Text>
+      </FadeUp>
+      <FadeUp delay={150}>
+        <Text style={[type.body, { fontSize: 18, lineHeight: 28, marginTop: spacing.xl }]}>
+          Crée un compte pour sauvegarder ton historique et suivre tes stats.{' '}
+          <Serif color={colors.text} style={{ fontSize: 20 }}>
+            Ou joue tout de suite sans inscription.
+          </Serif>
+        </Text>
+      </FadeUp>
+      <FadeUp delay={250} style={{ marginTop: spacing.xxl, gap: 12 }}>
+        <Button label="Jouer sans compte" onPress={enterGuestMode} />
+        <View style={{ flexDirection: 'row', gap: 12 }}>
+          <Button
+            variant="secondary"
+            label="Se connecter"
+            onPress={() => router.push('/login')}
+            style={styles.half}
+          />
+          <Button
+            variant="secondary"
+            label="Créer un compte"
+            onPress={() => router.push('/register')}
+            style={styles.half}
+          />
+        </View>
+      </FadeUp>
+    </Screen>
+  )
+}
+
+function Home() {
+  const { isGuest, leaveGuestMode } = useAuth()
+  const { resetGame } = useGame()
+  const [showHelp, setShowHelp] = useState(false)
+
+  async function handleLogout() {
+    if (isGuest) await leaveGuestMode()
+    else await signOutUser().catch(() => {})
+  }
+
+  function startLocal() {
+    resetGame()
+    router.push('/setup')
+  }
+
+  return (
+    <Screen>
+      <View style={styles.topBar}>
+        <Signature />
+        <UserMenu
+          isGuest={isGuest}
+          onProfile={() => router.push('/profile')}
+          onHistory={() => router.push('/history')}
+          onLogout={handleLogout}
+          onHelp={() => setShowHelp(true)}
+        />
+      </View>
+
+      <View style={styles.center}>
+        <FadeUp style={{ alignItems: 'center', marginTop: spacing.xxl }}>
+          <LogoVertical width={240} />
+        </FadeUp>
+        <FadeUp delay={250}>
+          <Text style={[type.body, styles.description]}>
+            Réunis tes amis, lance un extrait de {SAMPLE_DURATION_S} secondes et défiez-vous pour deviner le
+            morceau en premier.
+          </Text>
+          <Text style={[type.small, styles.facts]}>
+            1 à {MAX_PLAYERS} joueurs · {modesCountLabel().toLowerCase()} modes · {roundsLabel()} manches
+          </Text>
+        </FadeUp>
+        <FadeUp delay={400} style={{ marginTop: spacing.xl, gap: 12, alignSelf: 'stretch' }}>
+          <Button label="Jouer en local" onPress={startLocal} />
+          <Button variant="secondary" label="Jouer en ligne" onPress={() => router.push('/online')} />
+          <Pressable onPress={() => setShowHelp(true)} style={styles.helpLink} accessibilityRole="button">
+            <Text style={styles.helpLabel}>Comment ça se joue ?</Text>
+          </Pressable>
+        </FadeUp>
+      </View>
+
+      <HowToPlay visible={showHelp} onClose={() => setShowHelp(false)} />
+    </Screen>
+  )
+}
+
+export default function HomeScreen() {
+  const { user, isGuest, loading } = useAuth()
+  if (loading) return <View style={{ flex: 1, backgroundColor: colors.bg }} />
+  return user || isGuest ? <Home /> : <Welcome />
+}
+
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.bg,
-    paddingHorizontal: spacing.lg,
-  },
-  topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.md,
-  },
-  kicker: {
-    ...typography.kicker,
-    color: colors.textTertiary,
-  },
-  authLink: {
-    ...typography.label,
-    color: colors.green,
-  },
-  authName: {
-    ...typography.label,
-    color: colors.textSecondary,
-    maxWidth: 200,
-  },
-  authAction: {
-    color: colors.textTertiary,
-    fontWeight: '400',
-  },
-  hero: {
-    flex: 1,
-    justifyContent: 'center',
-  },
-  title: {
-    ...typography.display,
-    color: colors.text,
-  },
-  accent: {
-    color: colors.green,
-  },
-  subtitle: {
-    ...typography.body,
-    color: colors.textSecondary,
-    marginTop: spacing.lg,
-    maxWidth: 320,
-    lineHeight: 24,
-  },
-  actions: {
-    gap: spacing.md,
-  },
-  cta: {
-    backgroundColor: colors.green,
-    borderRadius: radii.full,
-    paddingVertical: spacing.md + 2,
-    alignItems: 'center',
-  },
-  ctaPressed: {
-    opacity: 0.85,
-    transform: [{ scale: 0.99 }],
-  },
-  ctaLabel: {
-    ...typography.label,
+  signature: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md },
+  center: { alignItems: 'center' },
+  description: { fontSize: 18, lineHeight: 28, textAlign: 'center', marginTop: spacing.xl },
+  facts: { fontSize: 15, textAlign: 'center', marginTop: spacing.md },
+  half: { flex: 1, paddingHorizontal: spacing.md },
+  helpLink: { alignSelf: 'center', minHeight: 44, justifyContent: 'center', paddingHorizontal: spacing.md, marginTop: spacing.sm },
+  helpLabel: {
+    fontFamily: fonts.sans400,
     fontSize: 16,
-    color: colors.bg,
-  },
-  ctaSecondary: {
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.full,
-    paddingVertical: spacing.md + 2,
-    alignItems: 'center',
-  },
-  ctaSecondaryLabel: {
-    ...typography.label,
-    fontSize: 16,
-    color: colors.text,
-  },
-  ctaSecondaryHint: {
-    ...typography.label,
-    fontSize: 13,
-    color: colors.textTertiary,
-    fontWeight: '400',
+    color: colors.textSecondary,
+    textDecorationLine: 'underline',
+    textDecorationColor: 'rgba(255,255,255,0.25)',
   },
 })

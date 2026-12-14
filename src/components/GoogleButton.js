@@ -9,11 +9,11 @@
 import { useState } from 'react'
 import { Pressable, Text, StyleSheet, ActivityIndicator } from 'react-native'
 import { router } from 'expo-router'
-import { colors, spacing, radii, typography } from '../theme'
+import { colors, fonts, spacing, radii } from '../theme'
 import { signInWithGoogle, traduireErreur } from '../services/auth'
 import GoogleLogo from './GoogleLogo'
 
-export default function GoogleButton({ onError }) {
+export default function GoogleButton({ onError, disabled }) {
   const [loading, setLoading] = useState(false)
 
   const handlePress = async () => {
@@ -21,7 +21,7 @@ export default function GoogleButton({ onError }) {
     setLoading(true)
     try {
       const session = await signInWithGoogle()
-      if (session) router.replace('/') // connecté → retour accueil
+      if (session) router.dismissAll() // connecté → retour à l'accueil
     } catch (err) {
       onError?.(traduireErreur(err))
     } finally {
@@ -31,15 +31,16 @@ export default function GoogleButton({ onError }) {
 
   return (
     <Pressable
-      style={({ pressed }) => [styles.button, pressed && styles.pressed]}
+      style={({ pressed }) => [styles.button, pressed && { backgroundColor: '#2e2e2e' }, (disabled || loading) && { opacity: 0.4 }]}
       onPress={handlePress}
-      disabled={loading}
+      disabled={disabled || loading}
+      accessibilityRole="button"
     >
       {loading ? (
         <ActivityIndicator color={colors.text} />
       ) : (
         <>
-          <GoogleLogo size={20} />
+          <GoogleLogo size={18} />
           <Text style={styles.label}>Continuer avec Google</Text>
         </>
       )}
@@ -50,15 +51,15 @@ export default function GoogleButton({ onError }) {
 const styles = StyleSheet.create({
   button: {
     flexDirection: 'row',
-    gap: spacing.sm,
+    gap: 12,
+    minHeight: 52,
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.elevated,
     borderRadius: radii.full,
-    paddingVertical: spacing.md + 2,
+    paddingHorizontal: spacing.lg,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  pressed: { opacity: 0.85, transform: [{ scale: 0.99 }] },
-  label: { ...typography.label, fontSize: 16, color: colors.text },
+  label: { fontFamily: fonts.sans500, fontSize: 16, color: colors.text },
 })

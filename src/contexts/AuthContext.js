@@ -1,37 +1,44 @@
 /*
   AuthContext — état d'authentification partagé dans toute l'app mobile.
   ---------------------------------------------------------------------------
-  Unique entorse à la règle « pas de Context » (comme sur le web) : l'auth doit
-  être accessible partout. Porté de la version web, avec EN PLUS la gestion du
-  deep link spécifique au mobile.
+  Porté de la version web, avec EN PLUS la gestion du deep link mobile.
 
   Deep link : quand l'utilisateur clique le lien de confirmation (ou de reset)
   reçu par email, le système rouvre l'app avec une URL contenant les tokens.
-  On capte cette URL (useURL), on en extrait access_token / refresh_token, et on
-  ouvre la session via setSession — c'est le pattern recommandé par Supabase pour
-  Expo. Ensuite onAuthStateChange prend le relais et met `user` à jour.
+  On capte cette URL (useURL), on ouvre la session via setSession, puis
+  onAuthStateChange prend le relais. Un lien de reset (type=recovery) lève le
+  drapeau passwordRecovery : l'app affiche alors l'écran « nouveau mot de passe ».
 
-  Le Context expose :
-   - user            : objet User Supabase (ou null)
-   - profile         : profil étendu PostgreSQL (username, stats…)
-   - loading         : true tant que le check de session initial n'est pas fini
-   - isAuthenticated : raccourci booléen
-   - passwordRecovery: true si l'utilisateur arrive d'un lien « mot de passe oublié »
-   - refreshProfile / clearPasswordRecovery
+  Invités (comme le web) :
+   - isGuest : l'utilisateur a choisi « Jouer sans compte » sur l'accueil.
+   - pour jouer EN LIGNE, un invité ouvre une session Supabase ANONYME. Cette
+     session n'est PAS un compte : `user` reste null pour elle, si bien que tout
+     ce qui est réservé aux comptes (profil, historique, sauvegarde) ignore
+     l'invité. Pour le jeu en ligne, on expose `playerId` = l'identifiant de la
+     session courante (compte OU invité).
+
+  Le Context expose : user, playerId, profile, loading, isAuthenticated,
+  isGuest / enterGuestMode / leaveGuestMode, passwordRecovery /
+  clearPasswordRecovery, refreshProfile.
 */
 
 import { createContext, useContext, useEffect, useState } from 'react'
 import { useURL } from 'expo-linking'
 import { supabase } from '../services/supabase'
 import { getUserProfile } from '../services/db'
-import { createSessionFromUrl } from '../services/auth'
+import { createSessionFromUrl, signOutUser } from '../services/auth'
 
 const AuthContext = createContext(null)
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null)
+  // Utilisateur de la session Supabase, anonyme compris
+  const [sessionUser, setSessionUser] = useState(null)
+  // Vrai compte uniquement (null pour une session invité anonyme)
+  const user = sessionUser && !sessionUser.is_anonymous ? sessionUser : null
+
   const [profile, setProfile] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [isGuest, setIsGuest] = useState(false)
   const [passwordRecovery, setPasswordRecovery] = useState(false)
 
   // URL de deep link courante (initiale + mises à jour). null si aucune.
@@ -40,17 +47,16 @@ export function AuthProvider({ children }) {
   // 1) Session initiale + abonnement aux changements (login, logout, refresh…).
   useEffect(() => {
     let active = true
-
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (!active) return
-      setUser(session?.user ?? null)
+      setSessionUser(session?.user ?? null)
       setLoading(false)
     })
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
-      setUser(session?.user ?? null)
+      setSessionUser(session?.user ?? null)
       if (event === 'PASSWORD_RECOVERY') setPasswordRecovery(true)
     })
 
@@ -63,19 +69,22 @@ export function AuthProvider({ children }) {
   // 2) Traitement du deep link de retour d'email (confirmation / reset).
   useEffect(() => {
     if (!url) return
-    createSessionFromUrl(url).catch((err) =>
-      console.warn('Deep link auth ignoré :', err.message)
-    )
+    createSessionFromUrl(url)
+      .then((res) => {
+        if (res?.type === 'recovery') setPasswordRecovery(true)
+      })
+      .catch((err) => console.warn('Deep link auth ignoré :', err.message))
   }, [url])
 
-  // 3) Chargement du profil étendu à chaque changement d'utilisateur.
+  // 3) Chargement du profil étendu à chaque changement de compte.
+  const userId = user?.id ?? null
   useEffect(() => {
-    if (!user) {
+    if (!userId) {
       setProfile(null)
       return
     }
     let active = true
-    getUserProfile(user.id)
+    getUserProfile(userId)
       .then((prof) => active && setProfile(prof))
       .catch((err) => {
         console.error('Erreur chargement profil :', err)
@@ -84,18 +93,35 @@ export function AuthProvider({ children }) {
     return () => {
       active = false
     }
-  }, [user])
+  }, [userId])
+
+  // Un compte connecté n'est plus un invité.
+  useEffect(() => {
+    if (userId) setIsGuest(false)
+  }, [userId])
 
   async function refreshProfile() {
-    if (!user) return
-    setProfile(await getUserProfile(user.id))
+    if (!userId) return
+    setProfile(await getUserProfile(userId))
+  }
+
+  // Sortie du mode invité : on ferme aussi l'éventuelle session anonyme
+  // ouverte pour le jeu en ligne.
+  async function leaveGuestMode() {
+    setIsGuest(false)
+    if (sessionUser?.is_anonymous) await signOutUser().catch(() => {})
   }
 
   const value = {
     user,
+    // Identifiant utilisé en jeu en ligne (compte ou session invité anonyme)
+    playerId: sessionUser?.id ?? null,
     profile,
     loading,
     isAuthenticated: !!user,
+    isGuest,
+    enterGuestMode: () => setIsGuest(true),
+    leaveGuestMode,
     refreshProfile,
     passwordRecovery,
     clearPasswordRecovery: () => setPasswordRecovery(false),

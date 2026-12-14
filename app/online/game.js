@@ -39,7 +39,9 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { router } from 'expo-router'
 import { useAudioPlayer, setAudioModeAsync } from 'expo-audio'
-import { colors, spacing, radii, typography } from '../../src/theme'
+import { colors, fonts, spacing, radii, type } from '../../src/theme'
+import { BackButton, Button, Label, Serif } from '../../src/components/ui'
+import SoundBars from '../../src/components/ui/SoundBars'
 import { useAuth } from '../../src/contexts/AuthContext'
 import { useOnline } from '../../src/contexts/OnlineContext'
 import {
@@ -73,15 +75,39 @@ const READY_TIMEOUT_MS = 8000
 // Au-delà de ce retard sur le départ commun, on joue l'extrait en entier
 // (décalé) plutôt que d'en perdre le début.
 const LATE_RESTART_MS = 1500
-// Écart toléré entre la lecture de l'appareil et la position commune.
-const DRIFT_TOLERANCE_S = 0.25
+// Recalage fin : au-delà de DRIFT_FINE_S d'écart, on accélère/ralentit très
+// légèrement la lecture pour rattraper, plutôt que de sauter dans le fichier
+// (chaque saut fait « caler » le son). On revient à la vitesse normale dès
+// que l'écart passe sous DRIFT_OK_S. L'écart entre les deux seuils évite de
+// changer de vitesse sans arrêt (chaque changement peut faire accrocher le son).
+const DRIFT_FINE_S = 0.25
+const DRIFT_OK_S = 0.05
+const DRIFT_RATE = 0.05
+// Nombre maximal de changements de vitesse par extrait (accélérer + revenir).
+const MAX_RATE_CHANGES = 2
+
+/*
+  Délai de démarrage du lecteur du téléphone : entre player.play() et le son
+  qui sort vraiment, il s'écoule ~0,1 à 0,3 s selon l'appareil. Sans
+  compensation, le téléphone partait toujours un peu en retard et devait
+  rattraper EN COURS de lecture (ce qui s'entend). On le mesure à chaque
+  extrait et on le compense AVANT le départ : le lecteur, encore en pause, est
+  placé d'autant plus loin dans le morceau (aucun accroc audible).
+  Variable de module : la mesure profite aux manches suivantes.
+*/
+let startLatencyS = 0.15
+const START_LATENCY_MAX_S = 0.6
+// Au-delà de cet écart, un saut reste nécessaire (rare, et limité en nombre).
+const DRIFT_SEEK_S = 0.45
+const MAX_SEEKS = 2
 // Calage d'horloge : rafale à la connexion puis une mesure régulière.
 const CLOCK_PINGS = 6
 const CLOCK_PING_INTERVAL_MS = 5000
 
 export default function OnlineGameScreen() {
   const insets = useSafeAreaInsets()
-  const { user } = useAuth()
+  // playerId : compte OU session invité anonyme (pour le jeu en ligne)
+  const { user, playerId } = useAuth()
   const { room: ctxRoom, hostConfig, setRoom: setCtxRoom, setHostConfig, resetOnline } = useOnline()
 
   const player = useAudioPlayer()
@@ -98,7 +124,6 @@ export default function OnlineGameScreen() {
   const [timeLeft, setTimeLeft] = useState(QUESTION_S)
   const [prepError, setPrepError] = useState('')
 
-  const playerId = user?.id ?? null
   const isHost = !!playerId && !!room && room.host_id === playerId
 
   // Refs « valeur la plus récente » pour les handlers asynchrones / Realtime.
@@ -159,6 +184,7 @@ export default function OnlineGameScreen() {
     clearInterval(alignTimerRef.current)
     try {
       player.pause()
+      player.setPlaybackRate(1)
     } catch {}
   }
 
@@ -260,7 +286,8 @@ export default function OnlineGameScreen() {
       stopSample()
       if (!savedRef.current) {
         savedRef.current = true
-        saveMyOnlineGame({ room, players, userId: user?.id })
+        // Historique : comptes uniquement (un invité n'a pas d'historique)
+        if (user) saveMyOnlineGame({ room, players, userId: user.id })
       }
       return
     }
@@ -427,14 +454,26 @@ export default function OnlineGameScreen() {
     soundStartRef.current = soundStart
     setSoundStatus('ready')
 
+    // En avance sur le départ : on place le lecteur (en pause, donc sans
+    // accroc) à la position qui compense son délai de démarrage.
+    let preSeeked = false
+    if (r.audio && soundStart - Date.now() > 150) {
+      try {
+        player.seekTo(startLatencyS, 0, 0)
+        preSeeked = true
+      } catch {}
+    }
+
     clearTimeout(startTimerRef.current)
     startTimerRef.current = setTimeout(() => {
       if (playbackRef.current !== playback) return
       if (r.audio) {
         try {
-          // Léger retard (minuterie, chargement) : on rattrape la position commune.
-          const offset = (Date.now() - soundStart) / 1000
-          if (offset > DRIFT_TOLERANCE_S) player.seekTo(offset)
+          // En retard sur le départ (minuterie, chargement) : on rattrape la
+          // position commune. Saut PRÉCIS (tolérance 0) : par défaut le lecteur
+          // peut atterrir une demi-seconde à côté.
+          const late = (Date.now() - soundStart) / 1000
+          if (!preSeeked || late > 0.1) player.seekTo(Math.max(0, late) + startLatencyS, 0, 0)
           player.play()
         } catch {}
         startAlign(playback)
@@ -450,17 +489,60 @@ export default function OnlineGameScreen() {
     )
   }
 
-  // Recale la lecture si elle s'écarte de la position commune.
+  // Garde la lecture calée sur la position commune.
+  // Avant : un saut (seekTo) dès 0,25 s d'écart, toutes les 0,5 s. Sur
+  // téléphone, chaque saut dans un fichier en streaming recharge un bout du
+  // son : la lecture calait, ce qui recréait un écart… et un nouveau saut.
+  // Maintenant : écart notable → vitesse ajustée de ±5 % le temps de rattraper,
+  // puis retour à la normale (peu de changements) ; gros écart seulement → un
+  // saut précis, 2 au plus par extrait.
   function startAlign(playback) {
     clearInterval(alignTimerRef.current)
+    let seeks = 0
+    let lastSeekAt = 0
+    let rate = 1
+    let rateChanges = 0
+    let measured = false
+    const setRate = (next) => {
+      if (next === rate) return
+      // Retour à 1 toujours permis ; sinon, quota par extrait.
+      if (next !== 1 && rateChanges >= MAX_RATE_CHANGES) return
+      rate = next
+      rateChanges += 1
+      try {
+        player.setPlaybackRate(next, 'high')
+      } catch {}
+    }
     alignTimerRef.current = setInterval(() => {
       if (playbackRef.current !== playback) return clearInterval(alignTimerRef.current)
       const expected = (Date.now() - soundStartRef.current) / 1000
-      if (expected >= SAMPLE_S) return clearInterval(alignTimerRef.current)
+      if (expected >= SAMPLE_S) {
+        setRate(1)
+        return clearInterval(alignTimerRef.current)
+      }
       try {
-        if (!player.playing) return
-        if (Math.abs(player.currentTime - expected) > DRIFT_TOLERANCE_S) {
-          player.seekTo(expected)
+        if (!player.playing || Date.now() - lastSeekAt < 1000) return
+        const drift = player.currentTime - expected // > 0 : en avance
+        const gap = Math.abs(drift)
+        // Première mesure fiable (le son tourne depuis ~1 s) : on affine le
+        // délai de démarrage pour les prochaines manches. Un écart négatif
+        // = parti en retard = délai sous-estimé.
+        if (!measured && expected > 0.8 && rate === 1 && seeks === 0) {
+          measured = true
+          if (gap < 0.5) {
+            startLatencyS = Math.min(START_LATENCY_MAX_S, Math.max(0, startLatencyS - drift * 0.7))
+          }
+        }
+        if (gap > DRIFT_SEEK_S && seeks < MAX_SEEKS) {
+          seeks += 1
+          lastSeekAt = Date.now()
+          setRate(1)
+          player.seekTo(expected + 0.05, 0, 0)
+        } else if (rate === 1 && gap > DRIFT_FINE_S) {
+          setRate(drift < 0 ? 1 + DRIFT_RATE : 1 - DRIFT_RATE)
+        } else if (rate !== 1 && (gap < DRIFT_OK_S || Math.sign(drift) === Math.sign(rate - 1))) {
+          // Rattrapé (ou dépassé) : vitesse normale.
+          setRate(1)
         }
       } catch {}
     }, 500)
@@ -617,41 +699,54 @@ export default function OnlineGameScreen() {
     router.replace('/')
   }
 
+
   if (!room) return null
 
   const ranked = [...players].sort((a, b) => b.score - a.score)
   const answerLocked = !!myAnswer || room.round_revealed
   // Masque l'artiste pendant les propositions (Otaku + Multi-artistes) ; révélé au reveal.
   const hideSubtitle = room.mode === 'otaku' || room.mode === 'multi'
+  // Les barres ondulent tant que l'extrait (8 s) joue.
+  const sampleLive = soundStatus === 'live' && timeLeft > QUESTION_S - SAMPLE_S
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top + spacing.md, paddingBottom: insets.bottom + spacing.md }]}>
-      {/* En-tête : manche + quitter */}
-      <View style={styles.header}>
-        <View>
-          <Text style={styles.kicker}>MANCHE</Text>
-          <Text style={styles.roundNumber}>
-            {String(round?.round_number || room.current_round || 1).padStart(2, '0')}
-            <Text style={styles.roundTotal}> / {String(round?.total || room.rounds || 0).padStart(2, '0')}</Text>
-          </Text>
+    <View style={styles.container}>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{
+          paddingTop: insets.top + spacing.md,
+          paddingBottom: insets.bottom + spacing.xl,
+          paddingHorizontal: spacing.md,
+        }}
+      >
+        {/* En-tête : manche + quitter */}
+        <View style={styles.header}>
+          <View>
+            <Label>Manche</Label>
+            <Text style={styles.roundNumber}>
+              {String(round?.round_number || room.current_round || 1).padStart(2, '0')}
+              <Serif color={colors.textTertiary} style={{ fontSize: 22 }}>
+                {'  /  '}
+              </Serif>
+              <Text style={{ color: colors.textTertiary }}>
+                {String(round?.total || room.rounds || 0).padStart(2, '0')}
+              </Text>
+            </Text>
+          </View>
+          <BackButton label="Quitter" icon="close" onPress={handleExit} />
         </View>
-        <Pressable onPress={handleExit} hitSlop={12}>
-          <Text style={styles.backLabel}>Quitter ✕</Text>
-        </Pressable>
-      </View>
 
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
         {/* Préparation / chargement de la 1re manche */}
         {room.status !== 'finished' && !round && !result && (
           <CenteredBlock
             title={prepError ? 'Oups' : 'Préparation'}
-            subtitle={prepError || 'On construit la partie…'}
+            subtitle={prepError || (room.status === 'playing' ? 'Chargement de la manche…' : 'On construit la partie…')}
           />
         )}
 
         {/* PHASE PLAYING */}
         {room.status === 'playing' && !room.round_revealed && round && (
-          <View>
+          <View style={{ marginTop: spacing.xl }}>
             {!hasPlayed ? (
               <View style={styles.center}>
                 <Pressable
@@ -660,55 +755,53 @@ export default function OnlineGameScreen() {
                   disabled={waitingOthers}
                   accessibilityLabel="Lancer l'extrait"
                 >
-                  {waitingOthers ? (
-                    <ActivityIndicator color={colors.bg} size="large" />
-                  ) : (
-                    <View style={styles.playTriangle} />
-                  )}
+                  {waitingOthers ? <ActivityIndicator color={colors.bg} size="large" /> : <View style={styles.playTriangle} />}
                 </Pressable>
-                <Text style={styles.playHint}>
-                  {waitingOthers ? 'CHARGEMENT…' : "LANCER L'EXTRAIT"}
-                </Text>
+                <Label style={{ marginTop: spacing.lg }}>{waitingOthers ? 'Chargement…' : "Lancer l'extrait"}</Label>
               </View>
             ) : (
               <View>
-                {/* Chrono */}
-                <View style={styles.timerWrap}>
-                  <Text style={[styles.timerNumber, timeLeft <= 5 && { color: colors.pink }]}>{timeLeft}</Text>
-                  <View style={styles.progressTrack}>
-                    <View
-                      style={[
-                        styles.progressFill,
-                        {
-                          width: `${(timeLeft / QUESTION_S) * 100}%`,
-                          backgroundColor: timeLeft <= 5 ? colors.pink : colors.green,
-                        },
-                      ]}
-                    />
-                  </View>
+                {/* Barres aux couleurs du logo + chrono */}
+                <View style={styles.timerRow}>
+                  <SoundBars active={sampleLive} height={52} barWidth={8} gap={5} />
+                  {soundStatus === 'live' ? (
+                    <Text style={[styles.timerNumber, timeLeft <= 5 && { color: colors.danger }]}>{timeLeft}</Text>
+                  ) : (
+                    <Label color={colors.textSecondary} style={{ width: 128 }}>
+                      {soundStatus === 'ready' ? 'Ça commence…' : "Chargement de l'extrait…"}
+                    </Label>
+                  )}
                 </View>
 
-                <Text style={styles.instruction}>
-                  {soundStatus !== 'live' && !myAnswer
-                    ? 'Ça arrive…'
-                    : myAnswer === 'wrong'
+                <Label style={{ textAlign: 'center', marginBottom: spacing.lg }}>
+                  {myAnswer === 'wrong'
                     ? 'Raté — attends la révélation'
                     : myAnswer === 'correct'
                       ? 'Bonne réponse !'
                       : 'Tape la bonne proposition'}
-                </Text>
+                </Label>
 
-                <View style={styles.choices}>
+                <View style={{ gap: 12 }}>
                   {round.choices.map((choice, i) => (
                     <Pressable
                       key={`${choice.id}-${i}`}
-                      style={({ pressed }) => [styles.choiceCard, answerLocked && styles.choiceLocked, pressed && styles.cardPressed]}
+                      style={({ pressed }) => [
+                        styles.choiceCard,
+                        answerLocked && { opacity: 0.5 },
+                        pressed && { borderColor: colors.green, transform: [{ scale: 0.98 }] },
+                      ]}
                       onPress={() => handleBuzz(choice)}
                       disabled={answerLocked}
                     >
-                      <Text style={styles.choiceNumber}>{String(i + 1).padStart(2, '0')}</Text>
-                      <Text style={styles.choiceTitle} numberOfLines={2}>{choice.title}</Text>
-                      {!hideSubtitle && <Text style={styles.choiceArtist} numberOfLines={1}>{choice.artist?.name}</Text>}
+                      <Text style={[type.label, { marginBottom: 6 }]}>
+                        Proposition <Serif style={{ fontSize: 15 }}>n°{i + 1}</Serif>
+                      </Text>
+                      <Text style={styles.choiceTitle}>{choice.title}</Text>
+                      {!hideSubtitle ? (
+                        <Text style={styles.choiceArtist} numberOfLines={1}>
+                          {choice.artist?.name}
+                        </Text>
+                      ) : null}
                     </Pressable>
                   ))}
                 </View>
@@ -719,15 +812,15 @@ export default function OnlineGameScreen() {
 
         {/* PHASE REVEAL */}
         {room.status === 'playing' && room.round_revealed && result && (
-          <View>
+          <View style={{ marginTop: spacing.xl }}>
             <RevealBlock result={result} />
             <View style={{ marginTop: spacing.xl }}>
               {isHost ? (
-                <Pressable style={({ pressed }) => [styles.cta, pressed && styles.cardPressed]} onPress={handleNext}>
-                  <Text style={styles.ctaLabel}>{result.is_last ? 'Voir le classement' : 'Manche suivante'}</Text>
-                </Pressable>
+                <Button label={result.is_last ? 'Voir le classement' : 'Manche suivante'} onPress={handleNext} />
               ) : (
-                <Text style={styles.waitHint}>En attente — l'hôte continue…</Text>
+                <Text style={styles.waitHint}>
+                  <Serif style={{ fontSize: 17 }}>en attente —</Serif> l'hôte continue…
+                </Text>
               )}
             </View>
           </View>
@@ -735,43 +828,58 @@ export default function OnlineGameScreen() {
 
         {/* PHASE FINISHED — podium */}
         {room.status === 'finished' && (
-          <View>
-            <Text style={[styles.kicker, { color: colors.green, marginBottom: spacing.sm }]}>PARTIE TERMINÉE</Text>
-            <Text style={styles.podiumTitle}>
-              Le <Text style={{ color: colors.green }}>podium.</Text>
+          <View style={{ marginTop: spacing.xl }}>
+            <Label color={colors.green} style={{ marginBottom: spacing.sm }}>
+              Partie terminée
+            </Label>
+            <Text style={[type.hero, { fontSize: 44, lineHeight: 44, marginBottom: spacing.xl }]}>
+              Le{' '}
+              <Serif color={colors.green} style={{ fontSize: 46 }}>
+                podium.
+              </Serif>
             </Text>
-            <View style={styles.podiumList}>
-              {ranked.map((p, i) => (
-                <View key={p.id} style={styles.podiumRow}>
-                  <Text style={[styles.podiumRank, i === 0 && { color: colors.green }]}>{i + 1}</Text>
-                  <Text style={[styles.podiumName, i === 0 && { color: colors.green }]} numberOfLines={1}>{p.username}</Text>
-                  <Text style={[styles.podiumScore, i === 0 && { color: colors.green }]}>{p.score}</Text>
-                </View>
-              ))}
-            </View>
+            {ranked.map((p, i) => (
+              <View key={p.id} style={styles.podiumRow}>
+                <Serif color={i === 0 ? colors.green : colors.text} style={{ fontSize: 26, width: 36 }}>
+                  {i + 1}
+                </Serif>
+                <Text style={[styles.podiumName, i === 0 && { color: colors.green }]} numberOfLines={1}>
+                  {p.username}
+                </Text>
+                <Text style={[styles.podiumScore, i === 0 && { color: colors.green }]}>{p.score}</Text>
+              </View>
+            ))}
             <View style={{ marginTop: spacing.xl, gap: spacing.md }}>
               {isHost ? (
-                <Pressable style={({ pressed }) => [styles.cta, pressed && styles.cardPressed]} onPress={handleReplay}>
-                  <Text style={styles.ctaLabel}>Rejouer</Text>
-                </Pressable>
+                <Button label="Rejouer" onPress={handleReplay} />
               ) : (
-                <Text style={styles.waitHint}>En attente — l'hôte peut relancer une partie…</Text>
+                <Text style={styles.waitHint}>
+                  <Serif style={{ fontSize: 17 }}>en attente —</Serif> l'hôte peut relancer une partie…
+                </Text>
               )}
-              <Pressable onPress={handleExit} hitSlop={8}>
+              <Pressable onPress={handleExit} style={styles.leave} accessibilityRole="button">
                 <Text style={styles.leaveLink}>Quitter le salon</Text>
               </Pressable>
             </View>
           </View>
         )}
 
-        {/* Scoreboard live (sauf en fin de partie où le podium suffit) */}
+        {/* Scores en direct */}
         {room.status !== 'finished' && players.length > 0 && (
           <View style={styles.scoreboard}>
-            <Text style={styles.scoreboardLabel}>SCORES EN DIRECT</Text>
+            <View style={styles.scoreboardHeader}>
+              <Text style={type.label}>
+                Scores <Serif color={colors.textSecondary} style={{ fontSize: 15 }}>en direct</Serif>
+              </Text>
+            </View>
             {ranked.map((p, i) => (
-              <View key={p.id} style={[styles.scoreRow, user && p.user_id === user.id && styles.scoreRowMe]}>
-                <Text style={styles.scoreRank}>{i + 1}</Text>
-                <Text style={styles.scoreName} numberOfLines={1}>{p.username}</Text>
+              <View key={p.id} style={[styles.scoreRow, playerId && p.user_id === playerId && styles.scoreRowMe]}>
+                <Serif color={colors.green} style={{ fontSize: 15, width: 22 }}>
+                  {i + 1}
+                </Serif>
+                <Text style={styles.scoreName} numberOfLines={1}>
+                  {p.username}
+                </Text>
                 <Text style={styles.scoreValue}>{p.score}</Text>
               </View>
             ))}
@@ -786,12 +894,13 @@ export default function OnlineGameScreen() {
 function CenteredBlock({ title, subtitle }) {
   return (
     <View style={styles.centered}>
-      <ActivityIndicator color={colors.purple} size="large" />
-      <Text style={styles.centeredTitle}>
+      <Text style={[type.hero, { fontSize: 38, lineHeight: 42, marginBottom: spacing.sm }]}>
         {title}
-        <Text style={{ color: colors.purple }}>.</Text>
+        <Serif color={colors.green} style={{ fontSize: 38 }}>
+          .
+        </Serif>
       </Text>
-      <Text style={styles.centeredSubtitle}>{subtitle}</Text>
+      <Text style={[type.body, { textAlign: 'center' }]}>{subtitle}</Text>
     </View>
   )
 }
@@ -801,77 +910,114 @@ function RevealBlock({ result }) {
   const track = result.correct || {}
   const cover = track.album?.cover_big || track.album?.cover_medium
   return (
-    <View style={styles.reveal}>
+    <View style={{ alignItems: 'center' }}>
       {cover ? <Image source={{ uri: cover }} style={styles.cover} /> : null}
-      <Text style={[styles.revealLabel, { color: result.winner_username ? colors.green : colors.pink }]}>
+      <Label
+        color={result.winner_username ? colors.green : colors.danger}
+        style={{ marginTop: spacing.lg, marginBottom: spacing.sm, textAlign: 'center' }}
+      >
         {result.winner_username ? `Trouvé par ${result.winner_username}` : "Personne n'a trouvé"}
-      </Text>
+      </Label>
       <Text style={styles.revealTitle}>{track.title}</Text>
-      <Text style={styles.revealArtist}>par {track.artist?.name}</Text>
+      <Text style={[type.body, { marginTop: spacing.sm, textAlign: 'center' }]}>
+        <Serif style={{ fontSize: 19 }}>par</Serif> {track.artist?.name}
+      </Text>
     </View>
   )
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: colors.bg, paddingHorizontal: spacing.lg },
-  scrollBody: { paddingBottom: spacing.xl, flexGrow: 1 },
-
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: spacing.lg },
-  kicker: { ...typography.kicker, color: colors.textTertiary },
-  backLabel: { ...typography.label, color: colors.textSecondary },
-  roundNumber: { ...typography.title, fontSize: 36, color: colors.text, marginTop: spacing.xs },
-  roundTotal: { color: colors.textTertiary, fontSize: 20 },
-
-  center: { alignItems: 'center', justifyContent: 'center', paddingVertical: spacing.xxl },
-  playButton: { width: 150, height: 150, borderRadius: radii.full, backgroundColor: colors.green, alignItems: 'center', justifyContent: 'center' },
-  playTriangle: {
-    marginLeft: 8, width: 0, height: 0,
-    borderTopWidth: 22, borderBottomWidth: 22, borderLeftWidth: 36,
-    borderTopColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: colors.bg,
+  container: { flex: 1, backgroundColor: colors.bg },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
+  roundNumber: {
+    fontFamily: fonts.display700,
+    fontSize: 30,
+    lineHeight: 34,
+    color: colors.text,
+    marginTop: 4,
+    fontVariant: ['tabular-nums'],
   },
-  playHint: { ...typography.kicker, color: colors.textTertiary, marginTop: spacing.lg },
-
-  timerWrap: { alignItems: 'center', marginBottom: spacing.xl },
-  timerNumber: { fontSize: 72, fontWeight: '800', color: colors.text, fontVariant: ['tabular-nums'] },
-  progressTrack: { width: '100%', height: 4, borderRadius: radii.full, backgroundColor: colors.elevated, marginTop: spacing.md, overflow: 'hidden' },
-  progressFill: { height: '100%', borderRadius: radii.full },
-
-  instruction: { ...typography.heading, fontSize: 20, color: colors.text, textAlign: 'center', marginBottom: spacing.lg },
-  choices: { gap: spacing.md },
-  choiceCard: { borderWidth: 1, borderColor: colors.border, backgroundColor: colors.card, borderRadius: radii.lg, padding: spacing.lg, minHeight: 80, justifyContent: 'center', overflow: 'hidden' },
-  choiceLocked: { opacity: 0.5 },
-  choiceNumber: { position: 'absolute', right: spacing.md, bottom: -10, fontSize: 64, fontStyle: 'italic', color: 'rgba(255,255,255,0.05)', fontWeight: '700' },
-  choiceTitle: { ...typography.heading, fontSize: 18, color: colors.text },
-  choiceArtist: { ...typography.body, fontSize: 14, color: colors.textSecondary, marginTop: 2 },
-  cardPressed: { opacity: 0.85, transform: [{ scale: 0.99 }] },
-
-  reveal: { alignItems: 'center', paddingTop: spacing.md },
-  cover: { width: 200, height: 200, borderRadius: radii.lg, marginBottom: spacing.lg, backgroundColor: colors.elevated },
-  revealLabel: { ...typography.kicker },
-  revealTitle: { ...typography.title, fontSize: 30, color: colors.text, textAlign: 'center', marginTop: spacing.sm },
-  revealArtist: { ...typography.body, color: colors.textSecondary, marginTop: spacing.xs },
-
-  podiumTitle: { ...typography.title, fontSize: 44, color: colors.text, marginBottom: spacing.lg },
-  podiumList: { gap: spacing.sm },
-  podiumRow: { flexDirection: 'row', alignItems: 'baseline', gap: spacing.md, borderBottomWidth: 1, borderBottomColor: colors.border, paddingBottom: spacing.md },
-  podiumRank: { fontStyle: 'italic', fontSize: 22, color: colors.text, width: 32 },
-  podiumName: { ...typography.heading, fontSize: 20, color: colors.text, flex: 1 },
-  podiumScore: { ...typography.heading, fontSize: 20, color: colors.text, fontVariant: ['tabular-nums'] },
-
-  cta: { backgroundColor: colors.green, borderRadius: radii.full, paddingVertical: spacing.md + 2, alignItems: 'center' },
-  ctaLabel: { ...typography.label, fontSize: 16, color: colors.bg },
-  waitHint: { fontSize: 13, color: colors.textTertiary, textAlign: 'center' },
-  leaveLink: { fontSize: 14, color: colors.textSecondary, textAlign: 'center', textDecorationLine: 'underline' },
-
-  scoreboard: { marginTop: spacing.xxl, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: spacing.lg },
-  scoreboardLabel: { fontSize: 10, letterSpacing: 3, color: colors.textTertiary, fontWeight: '600', marginBottom: spacing.md },
-  scoreRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, paddingVertical: spacing.sm, paddingHorizontal: spacing.sm, borderRadius: radii.sm },
+  centered: { alignItems: 'center', paddingVertical: spacing.xxxl },
+  center: { alignItems: 'center', paddingVertical: spacing.xl },
+  playButton: {
+    width: 148,
+    height: 148,
+    borderRadius: 74,
+    backgroundColor: colors.green,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: colors.green,
+    shadowOpacity: 0.4,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: 8 },
+    elevation: 10,
+  },
+  playTriangle: {
+    marginLeft: 10,
+    width: 0,
+    height: 0,
+    borderTopWidth: 22,
+    borderBottomWidth: 22,
+    borderLeftWidth: 34,
+    borderTopColor: 'transparent',
+    borderBottomColor: 'transparent',
+    borderLeftColor: colors.bg,
+  },
+  timerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.lg,
+    marginBottom: spacing.xl,
+  },
+  timerNumber: { fontFamily: fonts.display700, fontSize: 60, color: colors.text, fontVariant: ['tabular-nums'] },
+  choiceCard: {
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.lg,
+    padding: 18,
+    minHeight: 84,
+  },
+  choiceTitle: { fontFamily: fonts.display600, fontSize: 18, lineHeight: 22, color: colors.text },
+  choiceArtist: { fontFamily: fonts.sans400, fontSize: 14, color: colors.textSecondary, marginTop: 4 },
+  cover: { width: 168, height: 168, borderRadius: radii.md, backgroundColor: colors.card },
+  revealTitle: {
+    fontFamily: fonts.display700,
+    fontSize: 30,
+    lineHeight: 31,
+    color: colors.text,
+    textAlign: 'center',
+  },
+  waitHint: { fontFamily: fonts.sans400, fontSize: 15, color: colors.textTertiary, textAlign: 'center' },
+  podiumRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    paddingVertical: 12,
+  },
+  podiumName: { flex: 1, fontFamily: fonts.display700, fontSize: 20, color: colors.text },
+  podiumScore: { fontFamily: fonts.display700, fontSize: 20, color: colors.text, fontVariant: ['tabular-nums'] },
+  leave: { alignSelf: 'center', minHeight: 44, justifyContent: 'center', paddingHorizontal: spacing.md },
+  leaveLink: {
+    fontFamily: fonts.sans400,
+    fontSize: 15,
+    color: colors.textSecondary,
+    textDecorationLine: 'underline',
+  },
+  scoreboard: { marginTop: spacing.xxl },
+  scoreboardHeader: { borderBottomWidth: 1, borderBottomColor: colors.border, paddingBottom: 12, marginBottom: spacing.sm },
+  scoreRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radii.sm,
+  },
   scoreRowMe: { backgroundColor: 'rgba(255,255,255,0.04)' },
-  scoreRank: { fontStyle: 'italic', color: colors.purple, fontSize: 14, width: 20 },
-  scoreName: { flex: 1, color: colors.text, fontWeight: '500' },
-  scoreValue: { color: colors.text, fontWeight: '700', fontVariant: ['tabular-nums'] },
-
-  centered: { alignItems: 'center', justifyContent: 'center', paddingVertical: spacing.xxxl, gap: spacing.md },
-  centeredTitle: { ...typography.title, fontSize: 36, color: colors.text, marginTop: spacing.md },
-  centeredSubtitle: { ...typography.body, color: colors.textSecondary, textAlign: 'center', maxWidth: 300, lineHeight: 22 },
+  scoreName: { flex: 1, fontFamily: fonts.sans500, fontSize: 16, color: colors.text },
+  scoreValue: { fontFamily: fonts.display700, fontSize: 18, color: colors.text, fontVariant: ['tabular-nums'] },
 })

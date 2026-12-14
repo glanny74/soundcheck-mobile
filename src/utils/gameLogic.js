@@ -23,17 +23,19 @@ export function shuffle(array) {
  * @returns {Object|null}  - { correct, choices } ou null si pool insuffisant
  */
 export function buildQuestion(pool, usedIds = []) {
+  // On évite de repiocher un titre déjà utilisé comme bonne réponse.
   const available = pool.filter((t) => !usedIds.includes(t.id))
-  if (available.length < 4) return null // 1 correct + 3 leurres minimum
+  if (available.length === 0) return null
 
-  const correctIndex = Math.floor(Math.random() * available.length)
-  const correct = available[correctIndex]
+  const correct = available[Math.floor(Math.random() * available.length)]
 
-  // On exclut le correct ET les doublons de label (live/remix du même titre).
+  // Les leurres, eux, peuvent venir de TOUT le pool (y compris des titres déjà
+  // passés) : un pool de N titres donne ainsi N manches au lieu de N-3, ce qui
+  // compte pour les parties longues (20 ou 30 manches). On exclut aussi les
+  // doublons de label (live/remix du même titre).
   const correctLabel = formatLabel(correct)
-  const remaining = available.filter(
-    (t, i) => i !== correctIndex && formatLabel(t) !== correctLabel
-  )
+  const remaining = pool.filter((t) => t.id !== correct.id && formatLabel(t) !== correctLabel)
+  if (remaining.length < 3) return null // 1 correct + 3 leurres minimum
   const decoys = shuffle(remaining).slice(0, 3)
 
   return { correct, choices: shuffle([correct, ...decoys]) }
