@@ -32,6 +32,7 @@ import { takeTrackPool } from '../src/services/trackPool'
 import { saveGame } from '../src/services/db'
 import { buildQuestion, rankPlayers } from '../src/utils/gameLogic'
 import { playTick, playCorrect, playWrong } from '../src/utils/sounds'
+import * as haptics from '../src/utils/haptics'
 import { PLAYER_COLORS, POINTS_PER_CORRECT, QUESTION_TIME_S, SAMPLE_DURATION_S } from '../src/utils/gameRules'
 import { BackButton, Button, Label, Serif } from '../src/components/ui'
 import { LogoSymbol } from '../src/components/ui/Logo'
@@ -182,6 +183,7 @@ export default function GameScreen() {
       setTimeLeft((t) => {
         const next = Math.max(0, t - 1)
         if (next > 0) playTick(next <= 5)
+        if (next > 0 && next <= 5) haptics.tick()
         return next
       })
     }, 1000)
@@ -208,6 +210,7 @@ export default function GameScreen() {
 
   function startSample() {
     if (!question) return
+    haptics.press()
     timersStartedRef.current = false
     try {
       player.replace(question.correct.preview)
@@ -238,6 +241,7 @@ export default function GameScreen() {
 
   function handleAnswerSelect(track) {
     if (phaseRef.current !== 'playing' || !track) return
+    haptics.tap()
     try {
       player.pause()
     } catch {}
@@ -254,9 +258,11 @@ export default function GameScreen() {
       setScoreboard((prev) => prev.map((x) => (x.id === p.id ? { ...x, score: x.score + POINTS_PER_CORRECT } : x)))
       setLastResult('correct')
       playCorrect()
+      haptics.success()
     } else {
       setLastResult('wrong')
       playWrong()
+      haptics.error()
     }
     revealQuestion()
   }
@@ -265,6 +271,7 @@ export default function GameScreen() {
     if (phaseRef.current !== 'playing') return
     setLastResult('timeout')
     playWrong()
+    haptics.error()
     revealQuestion()
   }
 

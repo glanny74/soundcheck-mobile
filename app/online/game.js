@@ -62,6 +62,7 @@ import {
   saveMyOnlineGame,
 } from '../../src/realtime/onlineGameService'
 import { playTick, playCorrect, playWrong } from '../../src/utils/sounds'
+import * as haptics from '../../src/utils/haptics'
 
 const SAMPLE_S = 8
 const SAMPLE_MS = SAMPLE_S * 1000
@@ -317,6 +318,9 @@ export default function OnlineGameScreen() {
           setResult(res)
           if (res.winner_user_id === playerId) playCorrect()
           else if (!res.winner_user_id) playWrong()
+          // Vibration : celui qui a répondu l'a déjà sentie à sa réponse ;
+          // ici, seulement « personne n'a trouvé » pour qui n'a pas répondu.
+          if (!res.winner_user_id && !answeredRef.current) haptics.error()
         })
         .catch(() => {})
     } else {
@@ -410,6 +414,7 @@ export default function OnlineGameScreen() {
       // Le tic-tac s'arrête dès qu'on a répondu.
       if (left > 0 && left !== lastTickRef.current && !answeredRef.current) {
         playTick(left <= 5)
+        if (left <= 5) haptics.tick()
       }
       lastTickRef.current = left
       setTimeLeft(left)
@@ -552,6 +557,7 @@ export default function OnlineGameScreen() {
   async function handlePlayClick() {
     const r = roundRef.current
     if (!r || playbackRef.current || waitingRef.current) return
+    haptics.press()
     // Quelqu'un a déjà lancé cette manche : on rejoint son départ.
     const pending = pendingPlayRef.current
     if (pending && pending.round === r.round_number) {
@@ -668,10 +674,15 @@ export default function OnlineGameScreen() {
     if (myAnswer || room?.round_revealed) return
     setMyAnswer('pending')
     answeredRef.current = true
+    haptics.tap()
     try {
       const res = await submitAnswer(room.id, choice.id)
       setMyAnswer(res.is_correct ? 'correct' : 'wrong')
-      if (!res.is_correct) playWrong()
+      if (res.is_correct) haptics.success()
+      else {
+        playWrong()
+        haptics.error()
+      }
     } catch {
       setMyAnswer(null) // ex : « déjà répondu » / « trop tard » — on relâche
       answeredRef.current = false

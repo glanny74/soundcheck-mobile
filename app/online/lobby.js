@@ -24,6 +24,7 @@ import { useAuth } from '../../src/contexts/AuthContext'
 import { useOnline } from '../../src/contexts/OnlineContext'
 import { fetchPlayers, fetchRoom, leaveRoom, subscribeToRoom } from '../../src/realtime/roomService'
 import { Button, Label, Screen, ScreenHeader, Serif } from '../../src/components/ui'
+import * as haptics from '../../src/utils/haptics'
 
 const MIN_PLAYERS = 2
 
@@ -34,6 +35,7 @@ export default function LobbyScreen() {
   const [players, setPlayers] = useState([])
   const [notice, setNotice] = useState('')
   const navigatedRef = useRef(false)
+  const playerCountRef = useRef(null)
 
   const isHost = !!playerId && !!room && room.host_id === playerId
 
@@ -62,6 +64,7 @@ export default function LobbyScreen() {
       // La partie démarre → tout le monde bascule sur l'écran de jeu.
       if (r.status === 'playing') {
         navigatedRef.current = true
+        haptics.press()
         router.replace('/online/game')
       }
     }
@@ -81,6 +84,13 @@ export default function LobbyScreen() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // Petit tic quand un joueur arrive dans le salon (pas au premier affichage).
+  useEffect(() => {
+    const count = players.length
+    if (playerCountRef.current !== null && count > playerCountRef.current) haptics.select()
+    if (count > 0) playerCountRef.current = count
+  }, [players.length])
 
   async function handleLeave() {
     navigatedRef.current = true

@@ -22,6 +22,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import Svg, { Path } from 'react-native-svg'
 import { colors, fonts, spacing, radii, type } from '../../theme'
+import * as haptics from '../../utils/haptics'
 
 /* ----- Texte : étiquette en petites capitales (.label) ----- */
 export function Label({ children, style, color, ...props }) {
@@ -128,7 +129,10 @@ export function BackButton({ label = 'Retour', onPress, icon = 'chevron', style 
 export function Pill({ label, active, onPress, style }) {
   return (
     <Pressable
-      onPress={onPress}
+      onPress={() => {
+        if (!active) haptics.select()
+        onPress?.()
+      }}
       accessibilityRole="button"
       accessibilityState={{ selected: active }}
       style={[styles.pill, active ? styles.pillActive : styles.pillIdle, style]}
@@ -147,7 +151,10 @@ export function SegmentedControl({ options, value, onChange, renderLabel, big = 
         return (
           <Pressable
             key={String(opt)}
-            onPress={() => onChange(opt)}
+            onPress={() => {
+              if (!active) haptics.select()
+              onChange(opt)
+            }}
             accessibilityRole="button"
             accessibilityState={{ selected: active }}
             style={[styles.segmentItem, active && { backgroundColor: colors.green }]}

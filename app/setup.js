@@ -13,6 +13,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 import { colors, fonts, spacing, type } from '../src/theme'
 import { useGame } from '../src/contexts/GameContext'
 import { MAX_PLAYERS } from '../src/utils/gameRules'
+import * as haptics from '../src/utils/haptics'
 import { Button, ErrorText, HeroTitle, Label, Screen, ScreenHeader, Serif } from '../src/components/ui'
 
 const LAST_PLAYERS_STORAGE_KEY = 'sc_last_players'
@@ -33,7 +34,10 @@ function PlayerCountStepper({ value, onChange, max }) {
             return (
               <Pressable
                 key={n}
-                onPress={() => onChange(n)}
+                onPress={() => {
+                  if (!active) haptics.select()
+                  onChange(n)
+                }}
                 accessibilityRole="button"
                 accessibilityLabel={`${n} joueur${n > 1 ? 's' : ''}`}
                 accessibilityState={{ selected: active }}

@@ -15,6 +15,7 @@ import { colors, fonts, spacing, radii, type } from '../src/theme'
 import { useGame } from '../src/contexts/GameContext'
 import { POINTS_PER_CORRECT } from '../src/utils/gameRules'
 import { Button, Label, Screen, Serif } from '../src/components/ui'
+import * as haptics from '../src/utils/haptics'
 
 const CONFETTI_COLORS = [colors.green, '#FFFFFF', colors.greenHover]
 
@@ -137,6 +138,11 @@ export default function ResultsScreen() {
   const totalCorrect = totalPoints / POINTS_PER_CORRECT
   const gap = first && ranked.length > 1 ? first.score - ranked[ranked.length - 1].score : 0
   const nameSize = winnerNameSize(first?.name)
+
+  // Arrivée sur le podium : vibration « succès », avec les confettis.
+  useEffect(() => {
+    haptics.success()
+  }, [])
 
   function handleReplay() {
     prepareReplay()

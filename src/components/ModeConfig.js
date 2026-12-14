@@ -13,6 +13,7 @@ import { View, Text, TextInput, Pressable, Image, StyleSheet, ActivityIndicator 
 import { colors, fonts, spacing, radii, type } from '../theme'
 import { AVAILABLE_GENRES, AVAILABLE_LANGUAGES, searchArtist } from '../services/deezerApi'
 import { Label, Pill, SegmentedControl, Serif } from './ui'
+import * as haptics from '../utils/haptics'
 
 export function configError({ mode, artists, genre }) {
   if (!mode) return 'Choisis un mode de jeu.'
@@ -52,7 +53,10 @@ export function useArtistSearch(query, enabled) {
 export function ModeCard({ mode, selected, onPress }) {
   return (
     <Pressable
-      onPress={onPress}
+      onPress={() => {
+        if (!selected) haptics.select()
+        onPress?.()
+      }}
       accessibilityRole="button"
       accessibilityState={{ selected }}
       style={({ pressed }) => [
@@ -134,7 +138,10 @@ export function ArtistPicker({ mode, query, onQueryChange, results, searching, s
           {results.map((a) => (
             <Pressable
               key={a.id}
-              onPress={() => onSelect(a)}
+              onPress={() => {
+                haptics.select()
+                onSelect(a)
+              }}
               style={({ pressed }) => [styles.result, pressed && { backgroundColor: 'rgba(255,255,255,0.04)' }]}
             >
               <Image source={{ uri: a.picture_medium || a.picture }} style={styles.resultPicture} />
