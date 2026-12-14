@@ -1,17 +1,23 @@
 /*
   Boucle de jeu EN LIGNE — chacun sur son téléphone (route « /online/game »).
   ---------------------------------------------------------------------------
-  Porté de OnlineGame.jsx (web), adapté à React Native + expo-audio.
+  Porté de OnlineGame.jsx (web), adapté à React Native + expo-audio. Le web et
+  le mobile partagent le même back-end Supabase et le MÊME protocole temps réel :
+  un joueur web et un joueur mobile peuvent jouer dans le même salon.
 
   Tous les signaux live viennent de la table `rooms` (manche en cours, manche
-  révélée, statut), lue en temps réel. Le scoring est tranché côté serveur
-  (modèle hôte-autoritaire).
+  révélée, statut), lue en temps réel. Le scoring est tranché côté serveur.
 
-  Différence mobile vs web : en natif, il n'y a PAS de restriction d'autoplay
-  des navigateurs. On supprime donc l'étape « Activer le son » : le premier
-  joueur qui appuie sur « Lancer l'extrait » déclenche la lecture chez TOUS via
-  un message Broadcast. Chaque appareil lance ensuite son propre chrono de 15 s ;
-  quand il atteint zéro, l'HÔTE signale la fin de manche au serveur.
+  Lecture SYNCHRONISÉE (comme le web) :
+   - chaque joueur cale son horloge sur celle de l'hôte (ping / pong) ;
+   - à l'arrivée d'une manche, l'extrait est chargé et chacun annonce « prêt » ;
+   - le premier qui appuie sur « Lancer l'extrait » attend que tous soient prêts
+     (8 s max), puis annonce un départ commun `startAt` (heure de l'hôte) un peu
+     plus tard, selon la lenteur du réseau ;
+   - chacun démarre l'extrait à cet instant ; le chrono part quand le son SORT
+     sur l'appareil (un extrait encore en chargement ne coûte pas de temps).
+  Différence mobile : en natif, pas de restriction d'autoplay, donc pas
+  d'étape « Activer le son ».
 
   Phases (déduites de l'état serveur) :
    - preparing : l'HÔTE construit les questions (Deezer) puis lance la partie
@@ -55,8 +61,23 @@ import {
 } from '../../src/realtime/onlineGameService'
 import { playTick, playCorrect, playWrong } from '../../src/utils/sounds'
 
-const SAMPLE_MS = 8000
+const SAMPLE_S = 8
+const SAMPLE_MS = SAMPLE_S * 1000
 const QUESTION_S = 15
+// Mêmes réglages que le web (OnlineGame.jsx) : délai entre l'appui et le
+// départ commun, adapté au réseau mesuré, dans ces bornes.
+const LEAD_MIN_MS = 600
+const LEAD_MAX_MS = 2500
+// Attente maximale que l'extrait soit prêt chez tous avant le départ.
+const READY_TIMEOUT_MS = 8000
+// Au-delà de ce retard sur le départ commun, on joue l'extrait en entier
+// (décalé) plutôt que d'en perdre le début.
+const LATE_RESTART_MS = 1500
+// Écart toléré entre la lecture de l'appareil et la position commune.
+const DRIFT_TOLERANCE_S = 0.25
+// Calage d'horloge : rafale à la connexion puis une mesure régulière.
+const CLOCK_PINGS = 6
+const CLOCK_PING_INTERVAL_MS = 5000
 
 export default function OnlineGameScreen() {
   const insets = useSafeAreaInsets()
@@ -71,31 +92,74 @@ export default function OnlineGameScreen() {
   const [result, setResult] = useState(null) // reveal
   const [myAnswer, setMyAnswer] = useState(null) // null | 'pending' | 'correct' | 'wrong'
   const [hasPlayed, setHasPlayed] = useState(false)
+  const [waitingOthers, setWaitingOthers] = useState(false) // départ en attente des autres
+  // Son de la manche : 'idle' | 'loading' | 'ready' (départ imminent) | 'live'
+  const [soundStatus, setSoundStatus] = useState('idle')
   const [timeLeft, setTimeLeft] = useState(QUESTION_S)
   const [prepError, setPrepError] = useState('')
 
-  const isHost = user && room && room.host_id === user.id
+  const playerId = user?.id ?? null
+  const isHost = !!playerId && !!room && room.host_id === playerId
 
   // Refs « valeur la plus récente » pour les handlers asynchrones / Realtime.
   const roomRef = useRef(room)
-  const roundRef = useRef(null)
-  const isHostRef = useRef(isHost)
-  const hasPlayedRef = useRef(false)
+  const playersRef = useRef(players)
   roomRef.current = room
-  roundRef.current = round
-  isHostRef.current = isHost
+  playersRef.current = players
 
+  const roundRef = useRef(null) // manche chargée (géré à la main, comme le web)
+  const hasPlayedRef = useRef(false)
   const sampleTimerRef = useRef(null)
+  const startTimerRef = useRef(null)
+  const alignTimerRef = useRef(null)
   const countdownRef = useRef(null)
   const preparedRef = useRef(false)
   const savedRef = useRef(false)
   const gameStartedRef = useRef(false)
-  const sendPlayRef = useRef(null)
   const navigatedRef = useRef(false)
+  const sendPlayRef = useRef(null)
+  const sendClockRef = useRef(null)
+  const onPlayRef = useRef(() => {})
+  const onClockRef = useRef(() => {})
+  const onReadyRef = useRef(() => {})
+  const loadRoundRef = useRef(() => {})
+  const deadlineRef = useRef(0) // fin du chrono (timestamp local), 0 = pas lancé
+  const lastTickRef = useRef(QUESTION_S)
+  const answeredRef = useRef(false)
+  const playbackRef = useRef(null) // départ programmé : { round, startAt (heure hôte) }
+  const pendingPlayRef = useRef(null) // dernier départ annoncé par un autre joueur
+  const waitingRef = useRef(false)
+  const loadedUrlRef = useRef(null) // extrait chargé dans le lecteur
+  const soundStartRef = useRef(0) // instant local où l'extrait démarre ici
+  const audioPlanRef = useRef(null) // (hôte) fichiers audio de la partie, pour le web
+  // Écart entre l'horloge de l'hôte et la nôtre (ms), et trajet de la mesure retenue.
+  const clockOffsetRef = useRef(0)
+  const clockRoundTripRef = useRef(Infinity)
+  const roundTripsRef = useRef([])
+  // Joueurs dont l'extrait est prêt : Map(round → Map(userId → aller-retour))
+  const readyRef = useRef(new Map())
+
+  const hostNow = () => Date.now() + clockOffsetRef.current
+  const toLocalTime = (hostTime) => hostTime - clockOffsetRef.current
+
+  function myRoundTrip() {
+    const samples = [...roundTripsRef.current].sort((a, b) => a - b)
+    return samples.length ? samples[samples.length >> 1] : null
+  }
 
   function clearTimers() {
     clearTimeout(sampleTimerRef.current)
+    clearTimeout(startTimerRef.current)
+    clearInterval(alignTimerRef.current)
     clearInterval(countdownRef.current)
+  }
+
+  function stopSample() {
+    clearTimeout(startTimerRef.current)
+    clearInterval(alignTimerRef.current)
+    try {
+      player.pause()
+    } catch {}
   }
 
   // Audio jouable même en mode silencieux (iOS).
@@ -114,28 +178,51 @@ export default function OnlineGameScreen() {
     fetchRoom(roomId).then((r) => r && setRoom(r)).catch(() => {})
     fetchPlayers(roomId).then(setPlayers).catch(() => {})
 
-    const { unsubscribe, sendPlay } = subscribeToRoom(roomId, {
+    const { unsubscribe, sendPlay, sendClock } = subscribeToRoom(roomId, {
       onRoom: (r) => {
         setRoom(r)
         setCtxRoom(r)
       },
       onPlayers: setPlayers,
-      // Un joueur a lancé l'extrait → on déclenche la lecture ici aussi.
-      onPlay: (payload) => {
-        if (!payload || !roundRef.current) return
-        if (payload.round !== roundRef.current.round_number) return
-        if (hasPlayedRef.current || roomRef.current?.round_revealed) return
-        startSample({ fromRemote: true })
-      },
+      onPlay: (payload) => onPlayRef.current(payload),
+      onClock: (payload) => onClockRef.current(payload),
+      onReady: () => onReadyRef.current(),
     })
     sendPlayRef.current = sendPlay
+    sendClockRef.current = sendClock
 
     // Filet de sécurité : resync si un événement Realtime est manqué (veille
     // d'écran, réseau mobile instable…). Sans effet quand tout est déjà à jour.
     const pollId = setInterval(() => {
-      fetchRoom(roomId).then((r) => r && setRoom(r)).catch(() => {})
+      fetchRoom(roomId)
+        .then((r) => {
+          if (!r) return
+          setRoom(r)
+          // Manche en cours pas (ou mal) chargée ici : on retente.
+          if (
+            r.status === 'playing' &&
+            !r.round_revealed &&
+            roundRef.current?.round_number !== r.current_round
+          ) {
+            loadRoundRef.current(r.current_round)
+          }
+          // Chrono écoulé mais manche toujours ouverte : on redemande la
+          // clôture (le serveur refuse tant que le temps n'est pas écoulé).
+          if (
+            r.status === 'playing' &&
+            !r.round_revealed &&
+            deadlineRef.current &&
+            Date.now() > deadlineRef.current
+          ) {
+            endRoundTimeout(roomId).catch(() => {})
+          }
+        })
+        .catch(() => {})
       fetchPlayers(roomId).then(setPlayers).catch(() => {})
     }, 4000)
+
+    // Calage d'horloge continu (les joueurs, pas l'hôte : il est la référence).
+    const clockId = setInterval(() => onReadyRef.current(1), CLOCK_PING_INTERVAL_MS)
 
     // L'hôte qui arrive avec une config construit les questions et lance.
     if (hostConfig && !preparedRef.current) {
@@ -145,6 +232,9 @@ export default function OnlineGameScreen() {
           const questions = await buildOnlineQuestions(hostConfig)
           await startGame(roomId, hostConfig, questions)
           setHostConfig(null) // config consommée
+          // Les joueurs web téléchargent les extraits à l'avance avec cette liste.
+          audioPlanRef.current = questions.map((q) => q.audio)
+          sendAudioPlan()
         } catch (err) {
           setPrepError(err.message || 'Impossible de lancer la partie.')
         }
@@ -154,10 +244,9 @@ export default function OnlineGameScreen() {
     return () => {
       unsubscribe()
       clearInterval(pollId)
+      clearInterval(clockId)
       clearTimers()
-      try {
-        player.pause()
-      } catch {}
+      stopSample()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -168,9 +257,7 @@ export default function OnlineGameScreen() {
 
     if (room.status === 'finished') {
       clearTimers()
-      try {
-        player.pause()
-      } catch {}
+      stopSample()
       if (!savedRef.current) {
         savedRef.current = true
         saveMyOnlineGame({ room, players, userId: user?.id })
@@ -183,9 +270,7 @@ export default function OnlineGameScreen() {
       if (gameStartedRef.current && !navigatedRef.current) {
         navigatedRef.current = true
         clearTimers()
-        try {
-          player.pause()
-        } catch {}
+        stopSample()
         router.replace('/online/lobby')
       }
       return
@@ -197,95 +282,317 @@ export default function OnlineGameScreen() {
     if (room.round_revealed) {
       // Reveal : stop audio/chrono + bonne réponse + gagnant + scores.
       clearTimers()
-      try {
-        player.pause()
-      } catch {}
+      deadlineRef.current = 0
+      stopSample()
       getRoundResult(room.id)
         .then((res) => {
           if (!res) return
           setResult(res)
-          if (res.winner_user_id === user?.id) playCorrect()
+          if (res.winner_user_id === playerId) playCorrect()
           else if (!res.winner_user_id) playWrong()
         })
         .catch(() => {})
     } else {
-      // Nouvelle manche : on réinitialise et on précharge l'audio (sans le jouer).
+      // Nouvelle manche : on oublie l'ancienne (extrait compris) AVANT de
+      // charger la nouvelle, pour ne jamais relancer l'ancien son.
       clearTimers()
+      stopSample()
+      deadlineRef.current = 0
+      playbackRef.current = null
+      answeredRef.current = false
+      hasPlayedRef.current = false
+      lastTickRef.current = QUESTION_S
+      roundRef.current = null
+      setRound(null)
       setResult(null)
       setMyAnswer(null)
       setHasPlayed(false)
-      hasPlayedRef.current = false
+      setSoundStatus('idle')
       setTimeLeft(QUESTION_S)
-      getRound(room.id)
-        .then((r) => {
-          if (!r) return
-          setRound(r)
-          roundRef.current = r
-          if (r.audio) {
-            try {
-              player.replace(r.audio)
-            } catch {}
-          }
-        })
-        .catch(() => {})
+      loadRound(room.current_round)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room?.status, room?.current_round, room?.round_revealed])
 
-  // Chrono local (chaque appareil) ; à zéro, l'hôte clôt la manche.
-  function beginCountdown() {
-    clearInterval(countdownRef.current)
-    setTimeLeft(QUESTION_S)
-    countdownRef.current = setInterval(() => {
-      setTimeLeft((t) => {
-        const next = Math.max(0, t - 1)
-        if (next > 0) playTick(next <= 5)
-        if (next === 0) {
-          clearInterval(countdownRef.current)
-          if (isHostRef.current && roomRef.current) {
-            endRoundTimeout(roomRef.current.id).catch(() => {})
-          }
+  // Charge la manche (choix + audio) puis annonce « prêt » une fois l'extrait
+  // chargé dans le lecteur. En cas d'échec, le poll de 4 s retente.
+  function loadRound(roundNumber) {
+    const roomId = roomRef.current?.id
+    if (!roomId) return
+    getRound(roomId)
+      .then((r) => {
+        if (!r || r.round_number !== roundNumber) return
+        if (roundRef.current?.round_number === roundNumber) return
+        roundRef.current = r
+        setRound(r)
+        if (r.audio) {
+          loadedUrlRef.current = r.audio
+          try {
+            player.replace(r.audio)
+          } catch {}
+          // Prêt (ou en échec : inutile de faire attendre les autres).
+          waitLoaded(r.audio).then(() => announceReady(roundNumber))
+        } else {
+          announceReady(roundNumber)
         }
-        return next
+        // Un joueur a lancé l'extrait pendant qu'on chargeait : on le rejoint.
+        const pending = pendingPlayRef.current
+        if (pending && pending.round === roundNumber) schedulePlayback(pending.startAt)
       })
-    }, 1000)
+      .catch(() => {})
+  }
+  loadRoundRef.current = loadRound
+
+  // Résout à true quand l'extrait `url` est chargé dans le lecteur, à false
+  // au bout du délai ou si un autre extrait l'a remplacé.
+  function waitLoaded(url, timeoutMs = READY_TIMEOUT_MS) {
+    return new Promise((resolve) => {
+      const deadline = Date.now() + timeoutMs
+      const check = () => {
+        if (loadedUrlRef.current !== url) return resolve(false)
+        let loaded = false
+        try {
+          loaded = player.isLoaded
+        } catch {}
+        if (loaded) resolve(true)
+        else if (Date.now() > deadline) resolve(false)
+        else setTimeout(check, 100)
+      }
+      check()
+    })
   }
 
-  // Démarre l'extrait : audio 8 s + chrono. fromRemote = déclenché par un autre joueur.
-  function startSample({ fromRemote = false } = {}) {
-    if (hasPlayedRef.current || !roundRef.current) return
+  // (Hôte) diffuse la liste des fichiers audio de la partie.
+  function sendAudioPlan() {
+    if (!audioPlanRef.current || !sendClockRef.current) return
+    if (roomRef.current?.host_id !== playerId) return
+    sendClockRef.current({ type: 'plan', audios: audioPlanRef.current })
+  }
+
+  // Chrono recalculé depuis une ÉCHÉANCE absolue (départ du son + 15 s) :
+  // un timer ralenti (appli en arrière-plan) ne le fait pas dériver.
+  function beginCountdown(deadline) {
+    clearInterval(countdownRef.current)
+    deadlineRef.current = deadline
+    lastTickRef.current = QUESTION_S
+    countdownRef.current = setInterval(() => {
+      const left = Math.min(
+        QUESTION_S,
+        Math.max(0, Math.ceil((deadlineRef.current - Date.now()) / 1000))
+      )
+      // Le tic-tac s'arrête dès qu'on a répondu.
+      if (left > 0 && left !== lastTickRef.current && !answeredRef.current) {
+        playTick(left <= 5)
+      }
+      lastTickRef.current = left
+      setTimeLeft(left)
+      if (left === 0) {
+        clearInterval(countdownRef.current)
+        // N'importe quel joueur peut clore la manche (le serveur vérifie).
+        if (roomRef.current) endRoundTimeout(roomRef.current.id).catch(() => {})
+      }
+    }, 250)
+  }
+
+  // Programme le départ commun `startAt` (heure de l'hôte) sur cet appareil.
+  function schedulePlayback(startAt) {
+    const r = roundRef.current
+    if (!r || roomRef.current?.round_revealed) return
+    // Deux joueurs ont appuyé presque en même temps : le départ le plus tôt gagne.
+    const current = playbackRef.current
+    if (current && current.round === r.round_number && current.startAt <= startAt) return
+    const playback = { round: r.round_number, startAt }
+    playbackRef.current = playback
     hasPlayedRef.current = true
     setHasPlayed(true)
-    try {
-      player.seekTo(0)
-      player.play()
-    } catch {}
-    clearTimeout(sampleTimerRef.current)
-    sampleTimerRef.current = setTimeout(() => {
-      try {
-        player.pause()
-      } catch {}
-    }, SAMPLE_MS)
-    beginCountdown()
+    setSoundStatus('loading')
+    playCurrent(playback)
   }
 
-  // Tap local : on joue ici ET on prévient les autres joueurs.
-  function handlePlayClick() {
-    startSample({ fromRemote: false })
-    if (sendPlayRef.current && roundRef.current) {
-      sendPlayRef.current({ round: roundRef.current.round_number })
+  // Instant local où l'extrait démarre : le départ commun, ou tout de suite
+  // s'il est déjà trop loin (extrait arrivé en retard).
+  function soundStartFor(playback) {
+    const commonStart = toLocalTime(playback.startAt)
+    return Date.now() - commonStart > LATE_RESTART_MS ? Date.now() + 100 : commonStart
+  }
+
+  // Le chrono et la fin de l'extrait partent du moment où le son SORT ici.
+  async function playCurrent(playback) {
+    const r = roundRef.current
+    if (!r || playback.round !== r.round_number) return
+    if (r.audio) await waitLoaded(r.audio) // en retard : on tente quand même
+    if (playbackRef.current !== playback) return // départ remplacé entre-temps
+
+    const soundStart = soundStartFor(playback)
+    soundStartRef.current = soundStart
+    setSoundStatus('ready')
+
+    clearTimeout(startTimerRef.current)
+    startTimerRef.current = setTimeout(() => {
+      if (playbackRef.current !== playback) return
+      if (r.audio) {
+        try {
+          // Léger retard (minuterie, chargement) : on rattrape la position commune.
+          const offset = (Date.now() - soundStart) / 1000
+          if (offset > DRIFT_TOLERANCE_S) player.seekTo(offset)
+          player.play()
+        } catch {}
+        startAlign(playback)
+      }
+      setSoundStatus('live')
+      beginCountdown(soundStart + QUESTION_S * 1000)
+    }, Math.max(0, soundStart - Date.now()))
+
+    clearTimeout(sampleTimerRef.current)
+    sampleTimerRef.current = setTimeout(
+      stopSample,
+      Math.max(0, soundStart + SAMPLE_MS - Date.now())
+    )
+  }
+
+  // Recale la lecture si elle s'écarte de la position commune.
+  function startAlign(playback) {
+    clearInterval(alignTimerRef.current)
+    alignTimerRef.current = setInterval(() => {
+      if (playbackRef.current !== playback) return clearInterval(alignTimerRef.current)
+      const expected = (Date.now() - soundStartRef.current) / 1000
+      if (expected >= SAMPLE_S) return clearInterval(alignTimerRef.current)
+      try {
+        if (!player.playing) return
+        if (Math.abs(player.currentTime - expected) > DRIFT_TOLERANCE_S) {
+          player.seekTo(expected)
+        }
+      } catch {}
+    }, 500)
+  }
+
+  // Tap local sur « Lancer l'extrait » → départ commun annoncé à tous.
+  async function handlePlayClick() {
+    const r = roundRef.current
+    if (!r || playbackRef.current || waitingRef.current) return
+    // Quelqu'un a déjà lancé cette manche : on rejoint son départ.
+    const pending = pendingPlayRef.current
+    if (pending && pending.round === r.round_number) {
+      schedulePlayback(pending.startAt)
+      return
+    }
+
+    // On attend que l'extrait soit prêt chez tout le monde (réseau lent)…
+    waitingRef.current = true
+    setWaitingOthers(true)
+    await waitForPlayersReady(r.round_number)
+    waitingRef.current = false
+    setWaitingOthers(false)
+    // … pendant ce temps, un autre joueur a pu lancer, ou la manche changer.
+    if (playbackRef.current || roundRef.current !== r) return
+
+    const startAt = hostNow() + computeLead(r.round_number)
+    schedulePlayback(startAt)
+    if (sendPlayRef.current) sendPlayRef.current({ round: r.round_number, startAt })
+  }
+
+  // Signale aux autres que l'extrait est prêt ici, avec l'aller-retour mesuré.
+  function announceReady(roundNumber) {
+    markReady(roundNumber, playerId, myRoundTrip())
+    if (sendClockRef.current && playerId) {
+      sendClockRef.current({ type: 'ready', round: roundNumber, from: playerId, rtt: myRoundTrip() })
+    }
+  }
+
+  function markReady(roundNumber, userId, roundTrip) {
+    if (!userId) return
+    if (!readyRef.current.has(roundNumber)) readyRef.current.set(roundNumber, new Map())
+    readyRef.current.get(roundNumber).set(userId, roundTrip ?? null)
+    for (const key of readyRef.current.keys()) {
+      if (key < roundNumber - 1) readyRef.current.delete(key)
+    }
+  }
+
+  // Résout quand tous les joueurs ont l'extrait prêt, ou au bout du délai.
+  function waitForPlayersReady(roundNumber) {
+    if (sendClockRef.current) sendClockRef.current({ type: 'ready?', round: roundNumber })
+    const allReady = () => {
+      const ready = readyRef.current.get(roundNumber)
+      return playersRef.current.every((p) => ready?.has(p.user_id))
+    }
+    return new Promise((resolve) => {
+      const deadline = Date.now() + READY_TIMEOUT_MS
+      const check = () => {
+        if (allReady() || Date.now() > deadline) resolve()
+        else setTimeout(check, 100)
+      }
+      check()
+    })
+  }
+
+  // Délai avant le départ commun, selon le joueur le plus lent du salon.
+  function computeLead(roundNumber) {
+    const reported = [...(readyRef.current.get(roundNumber)?.values() ?? [])]
+    const roundTrips = [...reported, myRoundTrip()].filter((v) => typeof v === 'number')
+    const slowest = roundTrips.length ? Math.max(...roundTrips) : 0
+    return Math.min(LEAD_MAX_MS, Math.max(LEAD_MIN_MS, Math.round(slowest * 1.2 + 300)))
+  }
+
+  // Signal « départ » d'un autre joueur (réassigné à chaque rendu).
+  onPlayRef.current = (payload) => {
+    if (!payload || typeof payload.startAt !== 'number') return
+    const known = pendingPlayRef.current
+    if (!known || known.round !== payload.round || payload.startAt < known.startAt) {
+      pendingPlayRef.current = { round: payload.round, startAt: payload.startAt }
+    }
+    // Manche pas encore chargée ici : loadRound la rejoindra à l'arrivée.
+    if (!roundRef.current || roundRef.current.round_number !== payload.round) return
+    if (roomRef.current?.round_revealed) return
+    schedulePlayback(payload.startAt)
+  }
+
+  // Calage d'horloge : l'hôte répond aux « ping » avec son heure ; chaque
+  // joueur garde la mesure au trajet le plus court (la plus fiable).
+  onClockRef.current = (payload) => {
+    if (!payload) return
+    if (payload.type === 'ping' && isHost && sendClockRef.current) {
+      sendClockRef.current({ type: 'pong', to: payload.from, t0: payload.t0, hostTime: Date.now() })
+    } else if (payload.type === 'pong' && payload.to === playerId) {
+      const t1 = Date.now()
+      const roundTrip = t1 - payload.t0
+      roundTripsRef.current = [...roundTripsRef.current.slice(-9), roundTrip]
+      if (roundTrip < clockRoundTripRef.current) {
+        clockRoundTripRef.current = roundTrip
+        clockOffsetRef.current = payload.hostTime - (payload.t0 + t1) / 2
+      }
+    } else if (payload.type === 'ready') {
+      markReady(payload.round, payload.from, payload.rtt)
+    } else if (payload.type === 'ready?') {
+      // Un joueur va lancer : on lui redit si notre extrait est prêt.
+      if (readyRef.current.get(payload.round)?.has(playerId)) announceReady(payload.round)
+    } else if (payload.type === 'plan?') {
+      // Un joueur web arrivé en cours de route redemande la liste des extraits.
+      sendAudioPlan()
+    }
+    // 'plan' : sert au préchargement côté web ; le mobile charge manche par manche.
+  }
+
+  // Mesures d'horloge : une rafale à la connexion, puis une par intervalle.
+  onReadyRef.current = (count = CLOCK_PINGS) => {
+    if (isHost || !playerId || !sendClockRef.current) return
+    for (let i = 0; i < count; i++) {
+      setTimeout(() => {
+        sendClockRef.current?.({ type: 'ping', from: playerId, t0: Date.now() })
+      }, i * 300)
     }
   }
 
   async function handleBuzz(choice) {
     if (myAnswer || room?.round_revealed) return
     setMyAnswer('pending')
+    answeredRef.current = true
     try {
       const res = await submitAnswer(room.id, choice.id)
       setMyAnswer(res.is_correct ? 'correct' : 'wrong')
       if (!res.is_correct) playWrong()
     } catch {
       setMyAnswer(null) // ex : « déjà répondu » / « trop tard » — on relâche
+      answeredRef.current = false
     }
   }
 
@@ -350,10 +657,18 @@ export default function OnlineGameScreen() {
                 <Pressable
                   style={({ pressed }) => [styles.playButton, pressed && { transform: [{ scale: 0.97 }] }]}
                   onPress={handlePlayClick}
+                  disabled={waitingOthers}
+                  accessibilityLabel="Lancer l'extrait"
                 >
-                  <View style={styles.playTriangle} />
+                  {waitingOthers ? (
+                    <ActivityIndicator color={colors.bg} size="large" />
+                  ) : (
+                    <View style={styles.playTriangle} />
+                  )}
                 </Pressable>
-                <Text style={styles.playHint}>LANCER L'EXTRAIT</Text>
+                <Text style={styles.playHint}>
+                  {waitingOthers ? 'CHARGEMENT…' : "LANCER L'EXTRAIT"}
+                </Text>
               </View>
             ) : (
               <View>
@@ -374,7 +689,9 @@ export default function OnlineGameScreen() {
                 </View>
 
                 <Text style={styles.instruction}>
-                  {myAnswer === 'wrong'
+                  {soundStatus !== 'live' && !myAnswer
+                    ? 'Ça arrive…'
+                    : myAnswer === 'wrong'
                     ? 'Raté — attends la révélation'
                     : myAnswer === 'correct'
                       ? 'Bonne réponse !'

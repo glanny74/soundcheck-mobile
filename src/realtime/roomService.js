@@ -28,11 +28,12 @@ import { supabase } from '../services/supabase'
  * Le mode/manches seront définis au lancement (l'hôte les choisit dans le lobby).
  * @returns la ligne `rooms` créée (avec son `code` à 5 chiffres).
  */
-export async function createRoom() {
+export async function createRoom(username) {
   const { data, error } = await supabase.rpc('create_room', {
     p_mode: null,
     p_mode_params: null,
     p_rounds: null,
+    p_username: username ?? null,
   })
   if (error) throw error
   return data
@@ -42,8 +43,11 @@ export async function createRoom() {
  * Rejoint un salon par son code à 5 chiffres.
  * @returns la ligne `rooms` rejointe.
  */
-export async function joinRoom(code) {
-  const { data, error } = await supabase.rpc('join_room', { p_code: code })
+export async function joinRoom(code, username) {
+  const { data, error } = await supabase.rpc('join_room', {
+    p_code: code,
+    p_username: username ?? null,
+  })
   if (error) throw error
   return data
 }
@@ -95,9 +99,12 @@ export async function fetchRoom(roomId) {
  * @param {(room:any) => void}      handlers.onRoom    - salon à jour
  * @param {(payload:any) => void}   handlers.onPlay    - signal « lancer l'extrait »
  *        émis par un joueur (Broadcast, éphémère) pour synchroniser la lecture.
- * @returns {{ unsubscribe: () => void, sendPlay: (payload:any) => void }}
+ * @param {(payload:any) => void}   handlers.onClock   - messages de calage
+ *        d'horloge entre les joueurs et l'hôte (ping / pong, prêt, plan audio).
+ * @param {() => void}              handlers.onReady   - canal connecté (on peut émettre)
+ * @returns {{ unsubscribe: () => void, sendPlay: (payload:any) => void, sendClock: (payload:any) => void }}
  */
-export function subscribeToRoom(roomId, { onPlayers, onRoom, onPlay } = {}) {
+export function subscribeToRoom(roomId, { onPlayers, onRoom, onPlay, onClock, onReady } = {}) {
   const refreshPlayers = () => {
     if (onPlayers) fetchPlayers(roomId).then(onPlayers).catch(() => {})
   }
@@ -120,14 +127,23 @@ export function subscribeToRoom(roomId, { onPlayers, onRoom, onPlay } = {}) {
     .on('broadcast', { event: 'play' }, ({ payload }) => {
       if (onPlay) onPlay(payload)
     })
-    .subscribe()
+    .on('broadcast', { event: 'clock' }, ({ payload }) => {
+      if (onClock) onClock(payload)
+    })
+    .subscribe((status) => {
+      if (status === 'SUBSCRIBED' && onReady) onReady()
+    })
 
   // Diffuse à tous les autres membres « lance l'extrait de la manche N ».
   const sendPlay = (payload) =>
     channel.send({ type: 'broadcast', event: 'play', payload })
 
+  const sendClock = (payload) =>
+    channel.send({ type: 'broadcast', event: 'clock', payload })
+
   return {
     unsubscribe: () => supabase.removeChannel(channel),
     sendPlay,
+    sendClock,
   }
 }
