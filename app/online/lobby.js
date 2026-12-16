@@ -17,25 +17,41 @@
 */
 
 import { useEffect, useRef, useState } from 'react'
+import AsyncStorage from '@react-native-async-storage/async-storage'
 import { View, Text, StyleSheet } from 'react-native'
 import { router } from 'expo-router'
 import { colors, fonts, spacing, type } from '../../src/theme'
 import { useAuth } from '../../src/contexts/AuthContext'
 import { useOnline } from '../../src/contexts/OnlineContext'
-import { fetchPlayers, fetchRoom, leaveRoom, subscribeToRoom } from '../../src/realtime/roomService'
+import {
+  fetchPlayers,
+  fetchRoom,
+  joinRoom,
+  leaveRoom,
+  removeRoomPlayer,
+  subscribeToRoom,
+} from '../../src/realtime/roomService'
 import { Button, Label, Screen, ScreenHeader, Serif } from '../../src/components/ui'
 import * as haptics from '../../src/utils/haptics'
 
 const MIN_PLAYERS = 2
+// Un joueur déconnecté (app fermée…) est retiré du salon par l'hôte après ce
+// délai (même règle que sur le web). Assez long pour un passage en
+// arrière-plan ou une coupure réseau courte.
+const ABSENT_GRACE_MS = 20000
 
 export default function LobbyScreen() {
-  const { playerId } = useAuth()
+  const { user, playerId } = useAuth()
   const { room: ctxRoom, setRoom: setCtxRoom, resetOnline } = useOnline()
   const [room, setRoom] = useState(ctxRoom)
   const [players, setPlayers] = useState([])
   const [notice, setNotice] = useState('')
   const navigatedRef = useRef(false)
   const playerCountRef = useRef(null)
+  // Joueurs connectés en ce moment (null tant que la présence n'est pas connue).
+  const [online, setOnline] = useState(null)
+  const absentTimersRef = useRef(new Map()) // userId -> timer de retrait
+  const rejoiningRef = useRef(false)
 
   const isHost = !!playerId && !!room && room.host_id === playerId
 
@@ -70,7 +86,12 @@ export default function LobbyScreen() {
     }
 
     fetchPlayers(roomId).then(setPlayers).catch(() => {})
-    const { unsubscribe } = subscribeToRoom(roomId, { onPlayers: setPlayers, onRoom: handleRoom })
+    const { unsubscribe } = subscribeToRoom(roomId, {
+      onPlayers: setPlayers,
+      onRoom: handleRoom,
+      presenceKey: playerId || undefined,
+      onPresence: setOnline,
+    })
     const pollId = setInterval(() => {
       fetchRoom(roomId)
         .then((r) => r && handleRoom(r))
@@ -85,12 +106,68 @@ export default function LobbyScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // Seuls les joueurs connectés s'affichent : un joueur qui ferme l'app
+  // disparaît tout de suite, et réapparaît s'il revient.
+  const visiblePlayers = online
+    ? players.filter((p) => p.user_id === playerId || online.has(p.user_id))
+    : players
+
+  // Hôte : retire les joueurs absents depuis ABSENT_GRACE_MS.
+  useEffect(() => {
+    const timers = absentTimersRef.current
+    if (!isHost || !online || !room || room.status !== 'lobby') return
+    for (const p of players) {
+      if (p.user_id === playerId) continue
+      if (online.has(p.user_id)) {
+        clearTimeout(timers.get(p.user_id))
+        timers.delete(p.user_id)
+      } else if (!timers.has(p.user_id)) {
+        timers.set(
+          p.user_id,
+          setTimeout(() => {
+            timers.delete(p.user_id)
+            removeRoomPlayer(room.id, p.user_id).catch(() => {})
+          }, ABSENT_GRACE_MS)
+        )
+      }
+    }
+  }, [isHost, online, players, playerId, room])
+
+  useEffect(() => {
+    const timers = absentTimersRef.current
+    return () => timers.forEach((t) => clearTimeout(t))
+  }, [])
+
+  // Retiré par l'hôte alors qu'on est toujours là (app en arrière-plan trop
+  // longtemps…) : on revient discrètement dans le salon.
+  useEffect(() => {
+    if (!room || !playerId || !players.length || room.status !== 'lobby') return
+    if (rejoiningRef.current || navigatedRef.current) return
+    if (players.some((p) => p.user_id === playerId)) return
+    // Petit délai : si on vient d'appuyer sur « Quitter », l'écran se ferme
+    // entre-temps et ce retour est annulé.
+    const timer = setTimeout(async () => {
+      if (navigatedRef.current) return
+      rejoiningRef.current = true
+      try {
+        const name = user ? undefined : (await AsyncStorage.getItem('sc_guest_name')) || undefined
+        await joinRoom(room.code, name)
+        setPlayers(await fetchPlayers(room.id))
+      } catch {
+        // Salon fermé ou complet : rien à faire ici.
+      } finally {
+        rejoiningRef.current = false
+      }
+    }, 1500)
+    return () => clearTimeout(timer)
+  }, [players, playerId, room, user])
+
   // Petit tic quand un joueur arrive dans le salon (pas au premier affichage).
   useEffect(() => {
-    const count = players.length
+    const count = visiblePlayers.length
     if (playerCountRef.current !== null && count > playerCountRef.current) haptics.select()
     if (count > 0) playerCountRef.current = count
-  }, [players.length])
+  }, [visiblePlayers.length])
 
   async function handleLeave() {
     navigatedRef.current = true
@@ -109,7 +186,7 @@ export default function LobbyScreen() {
   }
 
   if (!room) return null
-  const canStart = isHost && players.length >= MIN_PLAYERS
+  const canStart = isHost && visiblePlayers.length >= MIN_PLAYERS
 
   return (
     <Screen
@@ -152,10 +229,10 @@ export default function LobbyScreen() {
       <Text style={[type.label, { marginTop: spacing.xxl, marginBottom: spacing.md }]}>
         Joueurs{' '}
         <Serif color={colors.textSecondary} style={{ fontSize: 15 }}>
-          ({players.length}/{room.max_players})
+          ({visiblePlayers.length}/{room.max_players})
         </Serif>
       </Text>
-      {players.map((p, i) => (
+      {visiblePlayers.map((p, i) => (
         <View key={p.id} style={styles.playerRow}>
           <Serif color={colors.green} style={{ fontSize: 19, width: 32 }}>
             {String(i + 1).padStart(2, '0')}

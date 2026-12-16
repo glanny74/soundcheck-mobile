@@ -43,6 +43,19 @@ export async function createRoom(username) {
  * Rejoint un salon par son code à 5 chiffres.
  * @returns la ligne `rooms` rejointe.
  */
+/**
+ * L'hôte retire du salon d'attente un joueur qui n'est plus connecté
+ * (app fermée sans « Quitter »). Le serveur refuse hors lobby ou si
+ * l'appelant n'est pas l'hôte.
+ */
+export async function removeRoomPlayer(roomId, userId) {
+  const { error } = await supabase.rpc('remove_room_player', {
+    p_room_id: roomId,
+    p_user_id: userId,
+  })
+  if (error) throw error
+}
+
 export async function joinRoom(code, username) {
   const { data, error } = await supabase.rpc('join_room', {
     p_code: code,
@@ -104,7 +117,13 @@ export async function fetchRoom(roomId) {
  * @param {() => void}              handlers.onReady   - canal connecté (on peut émettre)
  * @returns {{ unsubscribe: () => void, sendPlay: (payload:any) => void, sendClock: (payload:any) => void }}
  */
-export function subscribeToRoom(roomId, { onPlayers, onRoom, onPlay, onClock, onReady } = {}) {
+// presenceKey : identifiant du joueur ; s'il est fourni, ce client signale sa
+// présence dans le salon (Realtime Presence, comme sur le web). onPresence
+// reçoit l'ensemble des joueurs connectés (leur identifiant) à chaque changement.
+export function subscribeToRoom(
+  roomId,
+  { onPlayers, onRoom, onPlay, onClock, onReady, presenceKey, onPresence } = {}
+) {
   const refreshPlayers = () => {
     if (onPlayers) fetchPlayers(roomId).then(onPlayers).catch(() => {})
   }
@@ -113,7 +132,10 @@ export function subscribeToRoom(roomId, { onPlayers, onRoom, onPlay, onClock, on
   }
 
   const channel = supabase
-    .channel(`room:${roomId}`)
+    .channel(`room:${roomId}`, presenceKey ? { config: { presence: { key: presenceKey } } } : undefined)
+    .on('presence', { event: 'sync' }, () => {
+      if (onPresence) onPresence(new Set(Object.keys(channel.presenceState())))
+    })
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'room_players', filter: `room_id=eq.${roomId}` },
@@ -131,7 +153,11 @@ export function subscribeToRoom(roomId, { onPlayers, onRoom, onPlay, onClock, on
       if (onClock) onClock(payload)
     })
     .subscribe((status) => {
-      if (status === 'SUBSCRIBED' && onReady) onReady()
+      if (status !== 'SUBSCRIBED') return
+      // Présence : retirée automatiquement par Supabase quand la connexion
+      // se ferme (app fermée, réseau perdu).
+      if (presenceKey) channel.track({ at: Date.now() }).catch(() => {})
+      if (onReady) onReady()
     })
 
   // Diffuse à tous les autres membres « lance l'extrait de la manche N ».
